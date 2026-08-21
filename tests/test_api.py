@@ -262,17 +262,36 @@ def test_storage_threshold_validation_and_telegram_configuration(
     assert deliveries[0][1] == "123456"
 
 
-def test_native_directory_picker_endpoint(
-    tmp_path: Path, monkeypatch, authenticated_client: TestClient
+def test_server_directory_browser_lists_only_directories(
+    tmp_path: Path, authenticated_client: TestClient
 ) -> None:
-    monkeypatch.setattr(main_module, "select_directory", lambda initial_path: str(tmp_path))
+    (tmp_path / "alpha").mkdir()
+    (tmp_path / "Beta").mkdir()
+    (tmp_path / "file.txt").write_text("not a directory", encoding="utf-8")
 
     response = authenticated_client.post(
-        "/api/select-directory", json={"initial_path": None}
+        "/api/browse-directories", json={"path": str(tmp_path)}
     )
 
     assert response.status_code == 200
-    assert response.json() == {"path": str(tmp_path), "cancelled": False}
+    result = response.json()
+    assert result["current_path"] == str(tmp_path.resolve())
+    assert result["parent_path"] == str(tmp_path.parent.resolve())
+    assert [entry["name"] for entry in result["entries"]] == ["alpha", "Beta"]
+    assert all(Path(entry["path"]).is_dir() for entry in result["entries"])
+    assert result["root_view"] is False
+    assert result["truncated"] is False
+
+
+def test_server_directory_browser_rejects_invalid_paths(
+    tmp_path: Path, authenticated_client: TestClient
+) -> None:
+    response = authenticated_client.post(
+        "/api/browse-directories", json={"path": str(tmp_path / "missing")}
+    )
+
+    assert response.status_code == 400
+    assert "does not exist" in response.json()["detail"]
 
 
 def test_sftp_profile_api_masks_credentials_and_tests_connection(

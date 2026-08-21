@@ -76,6 +76,16 @@ const elements = {
   runDetailMessage: document.querySelector("#run-detail-message"),
   runDetailOperations: document.querySelector("#run-detail-operations"),
   runDetailEmpty: document.querySelector("#run-detail-empty"),
+  directoryBrowser: document.querySelector("#directory-browser"),
+  closeDirectoryBrowser: document.querySelector("#close-directory-browser"),
+  cancelDirectoryBrowser: document.querySelector("#cancel-directory-browser"),
+  selectDirectory: document.querySelector("#select-directory"),
+  directoryRoots: document.querySelector("#directory-roots"),
+  directoryUp: document.querySelector("#directory-up"),
+  directoryAddressForm: document.querySelector("#directory-address-form"),
+  directoryAddress: document.querySelector("#directory-address"),
+  directoryEntries: document.querySelector("#directory-entries"),
+  directoryBrowserMessage: document.querySelector("#directory-browser-message"),
   toast: document.querySelector("#toast"),
 };
 
@@ -99,6 +109,11 @@ const state = {
   progressHideTimer: null,
   storageLoading: false,
   toastTimer: null,
+  directoryTargetInput: null,
+  directoryCurrentPath: null,
+  directoryParentPath: null,
+  directoryRootView: false,
+  directoryLoading: false,
 };
 
 function selectedMode() {
@@ -293,6 +308,105 @@ function renderGroupList() {
   });
 }
 
+function setDirectoryBrowserLoading(loading) {
+  state.directoryLoading = loading;
+  elements.directoryBrowser.classList.toggle("loading", loading);
+  elements.directoryRoots.disabled = loading || state.directoryRootView;
+  elements.directoryUp.disabled = loading || !state.directoryParentPath;
+  elements.selectDirectory.disabled = loading || !state.directoryCurrentPath;
+}
+
+function renderDirectoryBrowser(result) {
+  state.directoryCurrentPath = result.current_path;
+  state.directoryParentPath = result.parent_path;
+  state.directoryRootView = Boolean(result.root_view);
+  elements.directoryAddress.value = result.current_path || "";
+  elements.directoryUp.disabled = !result.parent_path;
+  elements.directoryRoots.disabled = Boolean(result.root_view);
+  elements.selectDirectory.disabled = !result.current_path;
+  elements.directoryEntries.replaceChildren();
+
+  result.entries.forEach(entry => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "directory-entry";
+    const icon = document.createElement("span");
+    icon.className = "directory-entry-icon";
+    icon.textContent = "DIR";
+    const label = document.createElement("span");
+    const name = document.createElement("strong");
+    name.textContent = entry.name;
+    const path = document.createElement("small");
+    path.textContent = entry.path;
+    label.append(name, path);
+    button.append(icon, label);
+    button.addEventListener("click", async () => {
+      try {
+        await loadDirectory(entry.path);
+      } catch {
+        // The directory browser displays the actionable error.
+      }
+    });
+    elements.directoryEntries.append(button);
+  });
+
+  if (!result.entries.length) {
+    const empty = document.createElement("p");
+    empty.className = "directory-empty";
+    empty.textContent = "This directory has no subfolders.";
+    elements.directoryEntries.append(empty);
+  }
+  elements.directoryBrowserMessage.classList.remove("error");
+  elements.directoryBrowserMessage.textContent = result.truncated
+    ? "Only the first 1,000 subfolders are displayed. Enter a more specific path above."
+    : result.root_view
+      ? "Choose a server drive or enter an absolute path."
+      : `${result.entries.length} subfolder${result.entries.length === 1 ? "" : "s"}`;
+}
+
+async function loadDirectory(path) {
+  if (state.directoryLoading) return;
+  setDirectoryBrowserLoading(true);
+  try {
+    const result = await api("/api/browse-directories", {
+      method: "POST",
+      body: { path: path || null },
+    });
+    renderDirectoryBrowser(result);
+  } catch (error) {
+    elements.directoryBrowserMessage.textContent = error.message;
+    elements.directoryBrowserMessage.classList.add("error");
+    throw error;
+  } finally {
+    setDirectoryBrowserLoading(false);
+  }
+}
+
+async function openDirectoryBrowser(input) {
+  state.directoryTargetInput = input;
+  elements.directoryBrowser.showModal();
+  const initialPath = input.value.trim() || null;
+  try {
+    await loadDirectory(initialPath);
+  } catch (error) {
+    if (initialPath) {
+      try {
+        await loadDirectory(null);
+        elements.directoryBrowserMessage.textContent = `${error.message} Showing server roots instead.`;
+        elements.directoryBrowserMessage.classList.add("error");
+      } catch {
+        // The original server error is already visible in the dialog.
+      }
+    }
+  }
+  elements.directoryAddress.focus();
+}
+
+function closeDirectoryBrowser() {
+  elements.directoryBrowser.close();
+  state.directoryTargetInput = null;
+}
+
 function createPathRow(side, value = "") {
   const row = document.createElement("div");
   row.className = "path-row";
@@ -307,27 +421,8 @@ function createPathRow(side, value = "") {
   browse.type = "button";
   browse.className = "browse-path";
   browse.textContent = "Browse…";
-  browse.title = "Open the Windows folder selector";
-  browse.addEventListener("click", async () => {
-    const originalText = browse.textContent;
-    browse.textContent = "Opening…";
-    browse.disabled = true;
-    try {
-      const result = await api("/api/select-directory", {
-        method: "POST",
-        body: { initial_path: input.value.trim() || null },
-      });
-      if (result.path) {
-        input.value = result.path;
-        markDirty();
-      }
-    } catch (error) {
-      showToast(error.message, true);
-    } finally {
-      browse.textContent = originalText;
-      browse.disabled = false;
-    }
-  });
+  browse.title = "Browse folders on the LocalSync server";
+  browse.addEventListener("click", () => openDirectoryBrowser(input));
   const remove = document.createElement("button");
   remove.type = "button";
   remove.className = "remove-path";
@@ -1258,6 +1353,43 @@ elements.historyNext.addEventListener("click", () => loadHistory(state.historyPa
 elements.closeRunDetails.addEventListener("click", () => elements.runDetails.close());
 elements.runDetails.addEventListener("click", event => {
   if (event.target === elements.runDetails) elements.runDetails.close();
+});
+elements.closeDirectoryBrowser.addEventListener("click", closeDirectoryBrowser);
+elements.cancelDirectoryBrowser.addEventListener("click", closeDirectoryBrowser);
+elements.directoryBrowser.addEventListener("close", () => {
+  state.directoryTargetInput = null;
+});
+elements.directoryBrowser.addEventListener("click", event => {
+  if (event.target === elements.directoryBrowser) closeDirectoryBrowser();
+});
+elements.directoryAddressForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  try {
+    await loadDirectory(elements.directoryAddress.value.trim());
+  } catch {
+    // The directory browser displays the actionable error.
+  }
+});
+elements.directoryRoots.addEventListener("click", async () => {
+  try {
+    await loadDirectory(null);
+  } catch {
+    // The directory browser displays the actionable error.
+  }
+});
+elements.directoryUp.addEventListener("click", async () => {
+  if (!state.directoryParentPath) return;
+  try {
+    await loadDirectory(state.directoryParentPath);
+  } catch {
+    // The directory browser displays the actionable error.
+  }
+});
+elements.selectDirectory.addEventListener("click", () => {
+  if (!state.directoryTargetInput || !state.directoryCurrentPath) return;
+  state.directoryTargetInput.value = state.directoryCurrentPath;
+  markDirty();
+  closeDirectoryBrowser();
 });
 
 window.LocalSyncAuth.initialize(async () => {

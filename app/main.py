@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .database import Database, DatabaseError
-from .directory_picker import DirectoryPickerError, select_directory
+from .directory_browser import DirectoryBrowserError, browse_directories
 from .group_service import GroupBusyError, build_group_plan, run_saved_group
 from .monitoring import MonitoringService
 from .notifications import (
@@ -194,8 +194,8 @@ class PathRequest(BaseModel):
     path: str = Field(min_length=1, max_length=4096)
 
 
-class DirectoryPickerRequest(BaseModel):
-    initial_path: str | None = Field(default=None, max_length=4096)
+class DirectoryBrowserRequest(BaseModel):
+    path: str | None = Field(default=None, max_length=4096)
 
 
 class RunRequest(BaseModel):
@@ -539,13 +539,12 @@ def path_info(request: PathRequest) -> dict[str, object]:
     return {"path": str(path), "exists": path.exists(), "is_directory": path.is_dir()}
 
 
-@app.post("/api/select-directory")
-def open_directory_picker(request: DirectoryPickerRequest):
+@app.post("/api/browse-directories")
+def browse_server_directories(request: DirectoryBrowserRequest) -> dict[str, object]:
     try:
-        selected_path = select_directory(request.initial_path)
-        return {"path": selected_path, "cancelled": selected_path is None}
-    except DirectoryPickerError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return browse_directories(request.path)
+    except DirectoryBrowserError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _validate_group_paths(payload: GroupPayload) -> None:

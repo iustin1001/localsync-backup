@@ -2,7 +2,7 @@
 
 LocalSync is a FastAPI web application for saving, previewing, synchronizing, and monitoring named groups of local, Windows-network, and SFTP backup destinations.
 
-Every local path row has a **Browse…** button that opens the operating system's native folder chooser when LocalSync is running in a graphical session. Typing and pasting remain available as fallbacks and are required for a headless service session.
+Every local path row has a **Browse…** button that opens a folder browser inside the web page. It lists directories on the computer running LocalSync—not on the phone or computer displaying the page—and works without a desktop session on Windows and Linux. Only authenticated administrators can browse, and only folders accessible to the operating-system account running LocalSync are shown. An absolute path can also be typed or pasted, including a Windows UNC share or a mounted Linux path.
 
 ## Group modes
 
@@ -83,7 +83,7 @@ Then open the address configured in `run.py` (currently <http://127.0.0.1:8082>)
 
 ## Start automatically with Windows
 
-Run `install\windows\LocalSync_enable.bat` to add LocalSync to the current Windows account's Startup folder. Before enabling startup, it checks the project files, Python version, virtual environment, pip, all packages in `requirements.txt`, FastAPI, Uvicorn, tkinter, the LocalSync application import, and the available SMART provider. It creates `.venv` and installs missing Python packages automatically when possible. If installation fails, it stops without enabling startup and displays the missing component and the exact recovery command. Smartmontools is optional: when it is missing, the preflight reports whether the CrystalDiskInfo history fallback is available and tells you how to enable direct SMART reads.
+Run `install\windows\LocalSync_enable.bat` to add LocalSync to the current Windows account's Startup folder. Before enabling startup, it checks the project files, Python version, virtual environment, pip, all packages in `requirements.txt`, FastAPI, Uvicorn, the LocalSync application import, and the available SMART provider. It creates `.venv` and installs missing Python packages automatically when possible. If installation fails, it stops without enabling startup and displays the missing component and the exact recovery command. Smartmontools is optional: when it is missing, the preflight reports whether the CrystalDiskInfo history fallback is available and tells you how to enable direct SMART reads.
 
 After the preflight succeeds, the script registers Windows startup and immediately launches `run.py` through the virtual environment's `pythonw.exe`, so no console window remains open. If this project's LocalSync instance is already active, it is safely restarted to avoid a duplicate port binding. LocalSync runs immediately and starts automatically again when that account signs in.
 
@@ -93,7 +93,7 @@ Run `install\windows\LocalSync_disable.bat` to remove the Startup entry. Disabli
 
 Run `install\windows\LocalSync_restart.bat` to repeat the dependency preflight, stop only the Python process executing this project's `run.py`, start it again without a console window, and verify the LocalSync health endpoint. Run `install\windows\LocalSync_delete.bat` to remove the startup registration and stop that LocalSync process. Delete does not remove the project directory, SQLite database, groups, settings, or run history.
 
-Startup is attached to Windows sign-in rather than the pre-login LocalSystem session. This is necessary for the native Browse folder dialog to appear on the user's desktop.
+Startup is attached to Windows sign-in and uses the signed-in account's filesystem permissions, encrypted secrets, and mapped network drives. The web folder browser itself does not require an interactive desktop window.
 
 ## Run automatically on Ubuntu or another systemd Linux distribution
 
@@ -122,7 +122,7 @@ sudo apt update
 sudo apt install python3 python3-venv python3-pip
 ```
 
-`python3-tk` is optional and is needed only for the native **Browse** dialog. A service started before graphical login may not have access to the desktop display; synchronization, monitoring, and manually entered paths continue to work. If automatic lingering cannot be enabled by the script, it prints the one-time `sudo loginctl enable-linger USERNAME` command. Without lingering, the user service starts at sign-in rather than pre-login boot.
+The web folder browser does not require `python3-tk`, a graphical desktop, or access to the server's display. If automatic lingering cannot be enabled by the script, it prints the one-time `sudo loginctl enable-linger USERNAME` command. Without lingering, the user service starts at sign-in rather than pre-login boot.
 
 Management commands mirror the Windows scripts:
 

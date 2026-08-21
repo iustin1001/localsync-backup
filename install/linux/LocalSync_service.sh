@@ -65,12 +65,7 @@ preflight() {
     "$VENV_PYTHON" -c 'import fastapi, uvicorn, paramiko, cryptography; from app.main import app; print("      FastAPI, Uvicorn, Paramiko, cryptography, and LocalSync are ready.")'
   ) || fail "LocalSync could not be imported. Run the command above without --quiet to inspect the dependency error."
 
-  if "$VENV_PYTHON" -c 'import tkinter' >/dev/null 2>&1; then
-    printf '%s\n' "      tkinter is installed for the optional native folder chooser."
-  else
-    printf '%s\n' "[NOTICE] tkinter is not installed. Synchronization works, but Browse requires typed paths."
-    printf '%s\n' "         On Ubuntu install it with: sudo apt install python3-tk"
-  fi
+  printf '%s\n' "      The authenticated web folder browser is ready; no graphical desktop or tkinter is required."
   printf '%s\n' "[NOTICE] Synchronization and capacity checks work on Linux; detailed physical-disk telemetry is currently Windows-specific."
   printf '\n%s\n' "LocalSync dependency preflight completed successfully."
 }

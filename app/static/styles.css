@@ -332,6 +332,29 @@ td:nth-child(2) { color: var(--ink); font-family: "Cascadia Code", Consolas, mon
 .dialog-header p:last-child { margin: 5px 0 0; color: var(--muted); font-size: 9px; }
 .run-dialog .table-wrap { max-height: 410px; overflow: auto; }
 .run-dialog td:nth-child(3) { max-width: 280px; font-family: "Cascadia Code", Consolas, monospace; font-size: 8px; overflow-wrap: anywhere; }
+.directory-dialog { width: min(780px, calc(100% - 32px)); max-height: min(760px, calc(100vh - 40px)); padding: 25px; border: 1px solid var(--line); border-radius: 15px; color: var(--ink); background: white; box-shadow: 0 25px 80px rgba(0,0,0,.22); }
+.directory-dialog::backdrop { background: rgba(10,25,20,.54); backdrop-filter: blur(2px); }
+.directory-browser-toolbar { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 7px; }
+.directory-address-form { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
+.directory-address-form input { min-width: 0; height: 39px; padding: 0 10px; border: 1px solid #cbd5d1; border-radius: 8px; outline: none; font-family: "Cascadia Code", Consolas, monospace; font-size: 10px; }
+.directory-address-form button, .directory-nav-button { min-width: 48px; height: 39px; padding: 0 11px; border: 1px solid #cad5d0; border-radius: 8px; color: var(--green-dark); background: white; font-size: 9px; font-weight: 750; }
+.directory-address-form button:hover:not(:disabled), .directory-nav-button:hover:not(:disabled) { border-color: var(--green); background: var(--green-soft); }
+.directory-address-form button:disabled, .directory-nav-button:disabled { cursor: not-allowed; opacity: .45; }
+.directory-browser-message { min-height: 28px; padding: 9px 2px 6px; color: var(--muted); font-size: 9px; }
+.directory-browser-message.error { color: var(--red); }
+.directory-entries { min-height: 220px; max-height: min(420px, calc(100vh - 280px)); overflow-y: auto; border: 1px solid var(--line); border-radius: 9px; background: #fafcfb; }
+.directory-entry { width: 100%; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 10px; padding: 10px 12px; border: 0; border-bottom: 1px solid #e6ece9; color: inherit; background: transparent; text-align: left; }
+.directory-entry:last-child { border-bottom: 0; }
+.directory-entry:hover { background: var(--green-soft); }
+.directory-entry-icon { display: grid; place-items: center; width: 29px; height: 25px; border-radius: 6px; color: #d69b2d; background: #fff3d8; font-size: 12px; }
+.directory-entry strong, .directory-entry small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.directory-entry strong { font-size: 10px; }
+.directory-entry small { margin-top: 2px; color: var(--muted); font-family: "Cascadia Code", Consolas, monospace; font-size: 8px; }
+.directory-empty { margin: 0; padding: 75px 20px; color: var(--muted); font-size: 10px; text-align: center; }
+.directory-dialog.loading .directory-entries { opacity: .5; pointer-events: none; }
+.directory-dialog-footer { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding-top: 15px; }
+.directory-dialog-footer p { max-width: 440px; margin: 0; color: var(--muted); font-size: 9px; line-height: 1.45; }
+.directory-dialog-footer > div { display: flex; gap: 7px; }
 .admin-shell { width: min(960px, calc(100% - 32px)); margin: 0 auto; padding: 52px 0 80px; }
 .admin-heading { margin-bottom: 28px; }
 .admin-heading h1 { margin: 0; font-family: Georgia, serif; font-size: 36px; font-weight: 500; letter-spacing: -.03em; }
@@ -433,4 +456,8 @@ td:nth-child(2) { color: var(--ink); font-family: "Cascadia Code", Consolas, mon
   .admin-text-field > input { width: 100%; }
   .credentials-grid { grid-template-columns: 1fr; }
   .credentials-action { grid-column: auto; }
+  .directory-browser-toolbar { grid-template-columns: 1fr 1fr; }
+  .directory-address-form { grid-column: 1 / -1; grid-row: 1; }
+  .directory-dialog-footer { align-items: stretch; flex-direction: column; }
+  .directory-dialog-footer > div { display: grid; grid-template-columns: 1fr 1fr; }
 }

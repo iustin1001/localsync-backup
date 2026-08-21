@@ -131,14 +131,13 @@ if errorlevel 1 (
 )
 echo       All packages from requirements.txt are ready.
 
-echo [5/6] Validating LocalSync and the native folder picker...
-"%VENV_PYTHON%" -c "import fastapi, uvicorn, tkinter; from app.main import app; from app.storage_dashboard import describe_smart_provider; print('      FastAPI, Uvicorn, tkinter, and LocalSync are ready.'); print('      SMART: ' + describe_smart_provider())"
+echo [5/6] Validating LocalSync...
+"%VENV_PYTHON%" -c "import fastapi, uvicorn; from app.main import app; from app.storage_dashboard import describe_smart_provider; print('      FastAPI, Uvicorn, and LocalSync are ready.'); print('      SMART: ' + describe_smart_provider())"
 if errorlevel 1 (
     echo [ERROR] A required component could not be imported.
     echo.
-    echo If tkinter is missing, reinstall Python from python.org and include Tcl/Tk.
-    echo Otherwise run this command and review its error:
-    echo "%VENV_PYTHON%" -c "import fastapi, uvicorn, tkinter; from app.main import app"
+    echo Run this command and review its error:
+    echo "%VENV_PYTHON%" -c "import fastapi, uvicorn; from app.main import app"
     goto :failed
 )
 
