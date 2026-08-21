@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="Manage and monitor local directory synchronization groups.">
+    <title>LocalSync</title>
+    <link rel="stylesheet" href="/static/styles.css?v=20260821.2">
+    <script src="/static/auth.js?v=20260821.2" defer></script>
+    <script src="/static/app.js?v=20260821.2" defer></script>
+  </head>
+  <body>
+    <section id="auth-screen" class="auth-screen hidden">
+      <div class="auth-card">
+        <span class="brand-mark auth-logo" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M7 10h12l-3-3 2-2 7 7-7 7-2-2 3-3H7v-4Zm18 12H13l3 3-2 2-7-7 7-7 2 2-3 3h12v4Z"/></svg></span>
+        <p id="auth-kicker" class="eyebrow">SECURE ACCESS</p>
+        <h1 id="auth-title">Sign in to LocalSync</h1>
+        <p id="auth-description">Enter the administrator credentials for this computer.</p>
+        <form id="auth-form">
+          <label for="auth-username">Username</label>
+          <input id="auth-username" autocomplete="username" maxlength="80" required>
+          <label for="auth-password">Password</label>
+          <input id="auth-password" type="password" autocomplete="current-password" minlength="8" required>
+          <p id="auth-message" class="form-message"></p>
+          <button id="auth-submit" class="button primary" type="submit">Sign in</button>
+        </form>
+      </div>
+    </section>
+
+    <div id="app-content" class="hidden">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="LocalSync home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32"><path d="M7 10h12l-3-3 2-2 7 7-7 7-2-2 3-3H7v-4Zm18 12H13l3 3-2 2-7-7 7-7 2 2-3 3h12v4Z"/></svg>
+        </span>
+        <span>LocalSync</span>
+      </a>
+      <nav class="top-actions">
+        <span class="local-pill"><i></i> Local service active</span>
+        <a class="top-link" href="/admin">Admin panel</a>
+        <span id="current-username" class="current-user"></span>
+        <button id="logout-button" class="top-link button-link" type="button">Log out</button>
+      </nav>
+    </header>
+
+    <section id="storage-dashboard" class="storage-dashboard" aria-labelledby="storage-dashboard-title">
+      <div class="storage-dashboard-inner">
+        <div class="storage-dashboard-heading">
+          <div class="storage-title-wrap">
+            <span class="storage-title-icon" aria-hidden="true"><i></i><i></i></span>
+            <div><p class="eyebrow">STORAGE HEALTH</p><h1 id="storage-dashboard-title">Group drives</h1><p>Live capacity and hardware telemetry for disks used by your saved groups.</p></div>
+          </div>
+          <div class="storage-dashboard-actions"><span id="storage-updated">Loading drive information…</span><button id="storage-refresh" class="storage-refresh" type="button">Refresh</button></div>
+        </div>
+        <div id="storage-summary" class="storage-summary" aria-live="polite">
+          <div><strong>—</strong><span>Devices</span></div><div><strong>—</strong><span>Total space</span></div><div><strong>—</strong><span>Free space</span></div><div><strong>—</strong><span>Temperature</span></div><div><strong>—</strong><span>Alerts</span></div>
+        </div>
+        <div id="storage-devices" class="storage-devices"><div class="storage-loading">Reading disks and group paths…</div></div>
+        <div id="storage-warning" class="storage-warning hidden"></div>
+      </div>
+    </section>
+
+    <main class="app-shell">
+      <aside class="sidebar">
+        <div class="sidebar-heading">
+          <div><p class="eyebrow">WORKSPACE</p><h1>Sync groups</h1></div>
+          <button id="new-group" class="icon-button accent" type="button" title="New group" aria-label="Create a group">+</button>
+        </div>
+        <div id="group-list" class="group-list"></div>
+        <div id="no-groups" class="sidebar-empty hidden">
+          <span>＋</span>
+          <strong>No groups yet</strong>
+          <p>Create a named group to save paths and monitoring settings.</p>
+        </div>
+        <div class="database-note">
+          <svg viewBox="0 0 24 24"><path d="M12 3C7.6 3 4 4.3 4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6c0-1.7-3.6-3-8-3Zm0 2c3.5 0 5.7.8 6 1-.3.2-2.5 1-6 1s-5.7-.8-6-1c.3-.2 2.5-1 6-1Zm6 13c-.4.3-2.5 1-6 1s-5.6-.7-6-1v-2.4c1.5.6 3.7.9 6 .9s4.5-.3 6-.9V18Zm0-5c-.4.3-2.5 1-6 1s-5.6-.7-6-1v-2.4c1.5.6 3.7.9 6 .9s4.5-.3 6-.9V13Zm-6-3.5c-3.5 0-5.6-.7-6-1V8c1.5.6 3.7.9 6 .9s4.5-.3 6-.9v.5c-.4.3-2.5 1-6 1Z"/></svg>
+          <p><strong>Saved locally</strong><span>Groups and history use SQLite.</span></p>
+        </div>
+      </aside>
+
+      <section class="content">
+        <div id="welcome" class="welcome-card">
+          <div class="welcome-art"><span>A</span><i>→</i><span>B</span><span>B</span></div>
+          <p class="eyebrow">MULTI-PATH SYNC</p>
+          <h2>Create your first group</h2>
+          <p>Name a group, add its directory paths, and choose whether to run it manually or monitor it automatically.</p>
+          <button id="welcome-new-group" class="button primary" type="button">Create sync group</button>
+        </div>
+
+        <form id="group-form" class="hidden" novalidate>
+          <div class="editor-header">
+            <div class="name-field">
+              <label for="group-name">Group name</label>
+              <input id="group-name" maxlength="120" autocomplete="off" placeholder="For example: Project backups">
+            </div>
+            <div class="header-actions">
+              <span id="saved-indicator" class="saved-indicator hidden">Saved</span>
+              <button id="delete-group" class="icon-button danger" type="button" title="Delete group" aria-label="Delete group">
+                <svg viewBox="0 0 24 24"><path d="M8 4V2h8v2h5v2H3V4h5Zm-3 4h14l-1 14H6L5 8Zm3 2 .6 10h6.8L16 10H8Zm2 1h2v7h-2v-7Zm3 0h2v7h-2v-7Z"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <section class="panel paths-panel">
+            <div class="panel-title">
+              <div><p class="step">01</p><h2>Directory paths</h2><p>Add the folders that belong to each side of this group.</p></div>
+            </div>
+            <div class="paths-layout">
+              <div class="path-side side-a">
+                <div class="side-heading"><span class="side-letter">A</span><div><strong>Directory A</strong><small id="a-role">Source</small></div></div>
+                <div id="paths-a" class="path-list"></div>
+                <button id="add-path-a" class="add-path" type="button">＋ Add A path</button>
+              </div>
+              <div class="flow-mark" aria-hidden="true"><span id="flow-symbol">→</span></div>
+              <div class="path-side side-b">
+                <div class="side-heading"><span class="side-letter">B</span><div><strong>Directory B</strong><small id="b-role">Destinations</small></div></div>
+                <div id="paths-b" class="path-list"></div>
+                <div class="add-path-actions">
+                  <button id="add-path-b" class="add-path" type="button">＋ Add local B path</button>
+                  <button id="add-sftp-b" class="add-path remote-add" type="button">＋ Add SFTP destination</button>
+                </div>
+              </div>
+            </div>
+            <p id="path-rule" class="path-rule">A → B uses one A source and supports multiple B destinations.</p>
+          </section>
+
+          <section class="panel">
+            <div class="panel-title"><div><p class="step">02</p><h2>Synchronization rules</h2><p>Choose the direction and how different files should be handled.</p></div></div>
+            <div class="mode-grid" role="radiogroup" aria-label="Synchronization mode">
+              <label class="mode-option"><input type="radio" name="mode" value="a_to_b" checked><span><b>A <i>→</i> B</b><strong>One A to many B</strong><small>A is authoritative</small></span></label>
+              <label class="mode-option"><input type="radio" name="mode" value="b_to_a"><span><b>B <i>→</i> A</b><strong>One B to many A</strong><small>B is authoritative</small></span></label>
+              <label class="mode-option"><input type="radio" name="mode" value="two_way"><span><b>A <i>↔</i> B</b><strong>Multi-path two-way</strong><small>Converge every path</small></span></label>
+            </div>
+            <div class="rule-options">
+              <label id="mirror-option" class="switch-row">
+                <span><strong>Mirror each destination</strong><small>Delete destination items that do not exist in the source.</small></span>
+                <span class="switch"><input id="delete-extras" type="checkbox"><i></i></span>
+              </label>
+              <label id="conflict-option" class="select-row hidden" for="conflict-policy">
+                <span><strong>Different file policy</strong><small>Used when paths contain different copies of the same file.</small></span>
+                <select id="conflict-policy"><option value="newer">Newest copy wins</option><option value="a_wins">Directory A wins</option><option value="b_wins">Directory B wins</option></select>
+              </label>
+              <details class="exclusions">
+                <summary><span><strong>Excluded files</strong><small>Optional patterns such as <code>*.tmp</code>, <code>.git</code>, or <code>node_modules</code>.</small></span><i>⌄</i></summary>
+                <label class="sr-only" for="exclusions">Excluded file patterns</label>
+                <textarea id="exclusions" rows="4" spellcheck="false" placeholder="One pattern per line"></textarea>
+              </details>
+            </div>
+          </section>
+
+          <section class="panel monitoring-panel">
+            <div class="monitor-heading">
+              <div class="panel-title"><div><p class="step">03</p><h2>Monitoring</h2><p>Automatically check this group while LocalSync is running.</p></div></div>
+              <label class="switch large" aria-label="Enable monitoring"><input id="monitoring-enabled" type="checkbox"><i></i></label>
+            </div>
+            <div id="monitor-settings" class="monitor-settings disabled">
+              <label class="select-row" for="monitor-schedule-type"><span><strong>Schedule</strong><small>Run repeatedly or on selected days at a fixed time.</small></span><select id="monitor-schedule-type"><option value="interval">Repeated interval</option><option value="calendar">Days and time</option></select></label>
+              <div id="interval-schedule">
+                <label class="number-field" for="monitor-interval"><span><strong>Check every</strong><small>Minimum interval is 2 seconds.</small></span><span class="number-input"><input id="monitor-interval" type="number" min="2" max="86400" value="10"><b>seconds</b></span></label>
+              </div>
+              <div id="calendar-schedule" class="calendar-schedule hidden">
+                <div class="calendar-heading"><span><strong>Run on these days</strong><small>Times use the local time of this computer.</small></span><label for="monitor-time"><span>At</span><input id="monitor-time" type="time" value="02:00" step="60"></label></div>
+                <div class="weekday-picker" aria-label="Monitoring days">
+                  <label><input type="checkbox" name="monitor-weekday" value="0" checked><span>Mon</span></label>
+                  <label><input type="checkbox" name="monitor-weekday" value="1" checked><span>Tue</span></label>
+                  <label><input type="checkbox" name="monitor-weekday" value="2" checked><span>Wed</span></label>
+                  <label><input type="checkbox" name="monitor-weekday" value="3" checked><span>Thu</span></label>
+                  <label><input type="checkbox" name="monitor-weekday" value="4" checked><span>Fri</span></label>
+                  <label><input type="checkbox" name="monitor-weekday" value="5" checked><span>Sat</span></label>
+                  <label><input type="checkbox" name="monitor-weekday" value="6" checked><span>Sun</span></label>
+                </div>
+              </div>
+              <label class="switch-row compact"><span><strong>Monitor permanently</strong><small>Continue until you turn monitoring off.</small></span><span class="switch"><input id="monitor-permanent" type="checkbox" checked><i></i></span></label>
+              <label id="duration-row" class="number-field hidden" for="monitor-duration"><span><strong>Monitoring duration</strong><small>Monitoring turns itself off after this time.</small></span><span class="number-input"><input id="monitor-duration" type="number" min="1" max="525600" value="60"><b>minutes</b></span></label>
+              <label id="monitor-delete-confirm" class="delete-consent hidden"><input id="monitor-confirm-deletions" type="checkbox"><span><strong>Allow automatic mirror deletions</strong><small>Monitoring may repeatedly delete destination-only files without another prompt.</small></span></label>
+              <div class="monitor-info"><span>i</span>Permanent means permanent while the LocalSync server is running. Saved settings resume when you start it again.</div>
+            </div>
+          </section>
+
+          <div class="editor-actions">
+            <p id="form-message" class="form-message"></p>
+            <div>
+              <button id="save-group" class="button primary" type="submit">Save group</button>
+              <button id="preview-button" class="button secondary" type="button" disabled>Preview</button>
+              <button id="sync-button" class="button dark" type="button" disabled>Synchronize now</button>
+            </div>
+          </div>
+
+          <section id="live-progress" class="panel live-progress hidden" aria-live="polite">
+            <div class="live-progress-heading"><div><p class="step">LIVE SYNCHRONIZATION</p><h2 id="live-progress-title">Scanning directories</h2></div><span id="live-progress-status" class="status-pill">Running</span></div>
+            <div class="progress-track"><i id="live-progress-bar"></i></div>
+            <div class="live-progress-details"><strong id="live-progress-count">Preparing file list...</strong><span id="live-progress-operation"></span></div>
+          </section>
+
+          <section id="result-panel" class="panel results hidden" aria-live="polite">
+            <div class="result-heading"><div><p id="result-kicker" class="step">PREVIEW</p><h2 id="result-title">Changes ready to review</h2></div><span id="result-status" class="status-pill">Ready</span></div>
+            <div id="summary" class="summary-grid"></div>
+            <label id="deletion-confirmation" class="warning-box hidden"><span>!</span><span><strong>Confirm manual mirror deletions</strong><small>Destination-only items shown below will be deleted.</small></span><input id="confirm-deletions" type="checkbox"></label>
+            <div id="message-box" class="message-box hidden"></div>
+            <div class="table-wrap"><table><thead><tr><th>Action</th><th>Item</th><th>Reason</th><th>Size</th></tr></thead><tbody id="operation-list"></tbody></table><div id="empty-state" class="empty-state hidden">Every path in this group is already synchronized.</div></div>
+          </section>
+
+          <section id="history-panel" class="panel history-panel hidden">
+            <div class="result-heading">
+              <div><p class="step">GROUP LOG</p><h2>Recent runs</h2><p class="history-hint">Select a run to see every item added, updated, or removed.</p></div>
+              <div class="history-tools"><label for="history-page-size">Show</label><select id="history-page-size"><option value="10">10</option><option value="40">40</option><option value="100">100</option></select><button id="refresh-history" class="text-button" type="button">Refresh</button></div>
+            </div>
+            <div id="history-list" class="history-list"></div>
+            <div id="history-pagination" class="pagination hidden"><button id="history-previous" type="button">Previous</button><span id="history-page-label">Page 1 of 1</span><button id="history-next" type="button">Next</button></div>
+          </section>
+        </form>
+      </section>
+    </main>
+
+    <div id="toast" class="toast hidden" role="status"></div>
+    </div>
+
+    <dialog id="run-details" class="run-dialog">
+      <div class="dialog-header"><div><p class="step">RUN DETAILS</p><h2 id="run-detail-title">Synchronization details</h2><p id="run-detail-meta"></p></div><button id="close-run-details" class="icon-button" type="button" aria-label="Close">×</button></div>
+      <div id="run-detail-summary" class="summary-grid"></div>
+      <div id="run-detail-message" class="message-box hidden"></div>
+      <div class="table-wrap"><table><thead><tr><th>Action</th><th>Item</th><th>Destination</th><th>Reason</th><th>Size</th></tr></thead><tbody id="run-detail-operations"></tbody></table><div id="run-detail-empty" class="empty-state hidden">This run did not change any files.</div></div>
+    </dialog>
+  </body>
+</html>

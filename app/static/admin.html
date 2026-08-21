@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="LocalSync administrator settings.">
+    <title>Admin · LocalSync</title>
+    <link rel="stylesheet" href="/static/styles.css?v=20260821.2">
+    <script src="/static/auth.js?v=20260821.2" defer></script>
+    <script src="/static/admin.js?v=20260821.2" defer></script>
+  </head>
+  <body>
+    <section id="auth-screen" class="auth-screen hidden">
+      <div class="auth-card">
+        <span class="brand-mark auth-logo" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M7 10h12l-3-3 2-2 7 7-7 7-2-2 3-3H7v-4Zm18 12H13l3 3-2 2-7-7 7-7 2 2-3 3h12v4Z"/></svg></span>
+        <p id="auth-kicker" class="eyebrow">SECURE ACCESS</p>
+        <h1 id="auth-title">Sign in to LocalSync</h1>
+        <p id="auth-description">Enter the administrator credentials for this computer.</p>
+        <form id="auth-form">
+          <label for="auth-username">Username</label>
+          <input id="auth-username" autocomplete="username" maxlength="80" required>
+          <label for="auth-password">Password</label>
+          <input id="auth-password" type="password" autocomplete="current-password" minlength="8" required>
+          <p id="auth-message" class="form-message"></p>
+          <button id="auth-submit" class="button primary" type="submit">Sign in</button>
+        </form>
+      </div>
+    </section>
+
+    <div id="app-content" class="hidden">
+      <header class="topbar">
+        <a class="brand" href="/" aria-label="LocalSync home"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M7 10h12l-3-3 2-2 7 7-7 7-2-2 3-3H7v-4Zm18 12H13l3 3-2 2-7-7 7-7 2 2-3 3h12v4Z"/></svg></span><span>LocalSync</span></a>
+        <nav class="top-actions"><a class="top-link" href="/">Sync groups</a><span id="current-username" class="current-user"></span><button id="logout-button" class="top-link button-link" type="button">Log out</button></nav>
+      </header>
+
+      <main class="admin-shell">
+        <header class="admin-heading"><p class="eyebrow">ADMINISTRATION</p><h1>Application settings</h1><p>Manage global behavior, storage alert thresholds, Telegram notifications, and administrator credentials.</p></header>
+
+        <section class="panel admin-section">
+          <div class="panel-title"><div><p class="step">LOGS & DEFAULTS</p><h2>Application behavior</h2><p>These settings apply globally. Existing group-specific intervals are not overwritten.</p></div></div>
+          <form id="settings-form" class="admin-form">
+            <label class="admin-field" for="history-retention"><span><strong>Keep run logs for</strong><small>Runs older than this are permanently removed automatically.</small></span><span class="number-input"><input id="history-retention" type="number" min="1" max="3650" required><b>days</b></span></label>
+            <label class="admin-field" for="default-page-size"><span><strong>Default group-log page size</strong><small>Users can still switch between 10, 40, and 100 on the group page.</small></span><select id="default-page-size"><option value="10">10 runs</option><option value="40">40 runs</option><option value="100">100 runs</option></select></label>
+            <label class="admin-field" for="max-log-operations"><span><strong>Maximum details per run</strong><small>Limits stored file operations and conflicts for exceptionally large runs.</small></span><span class="number-input"><input id="max-log-operations" type="number" min="100" max="100000" required><b>items</b></span></label>
+            <label class="admin-field" for="preview-timeout"><span><strong>Preview time limit</strong><small>Stops unusually large or slow previews with a clear message.</small></span><span class="number-input"><input id="preview-timeout" type="number" min="10" max="3600" required><b>seconds</b></span></label>
+            <label class="admin-field" for="session-duration"><span><strong>Login session duration</strong><small>Administrators must sign in again after this period.</small></span><span class="number-input"><input id="session-duration" type="number" min="1" max="8760" required><b>hours</b></span></label>
+            <label class="admin-field" for="default-monitor-interval"><span><strong>Default monitor interval</strong><small>Pre-filled for new groups; minimum two seconds.</small></span><span class="number-input"><input id="default-monitor-interval" type="number" min="2" max="86400" required><b>seconds</b></span></label>
+            <div class="admin-subheading"><p class="step">STORAGE ALERTS</p><h3>Warning and critical thresholds</h3><p>The dashboard and Telegram monitor use the same values.</p></div>
+            <div class="admin-field"><span><strong>Disk temperature</strong><small>Warn first, then mark the disk critical at the higher value.</small></span><span class="threshold-pair"><label for="temperature-warning">Warning <span class="number-input"><input id="temperature-warning" type="number" min="20" max="100" required><b>°C</b></span></label><label for="temperature-critical">Critical <span class="number-input"><input id="temperature-critical" type="number" min="21" max="110" required><b>°C</b></span></label></span></div>
+            <div class="admin-field"><span><strong>SSD wear used</strong><small>Based on SMART percentage-used data when the SSD exposes it.</small></span><span class="threshold-pair"><label for="wear-warning">Warning <span class="number-input"><input id="wear-warning" type="number" min="1" max="99" required><b>%</b></span></label><label for="wear-critical">Critical <span class="number-input"><input id="wear-critical" type="number" min="2" max="100" required><b>%</b></span></label></span></div>
+            <div class="admin-field"><span><strong>Used volume space</strong><small>Applies to every volume referenced by a saved synchronization group.</small></span><span class="threshold-pair"><label for="used-warning">Warning <span class="number-input"><input id="used-warning" type="number" min="1" max="99" required><b>%</b></span></label><label for="used-critical">Critical <span class="number-input"><input id="used-critical" type="number" min="2" max="100" required><b>%</b></span></label></span></div>
+            <label class="admin-field" for="error-threshold"><span><strong>Reported disk errors</strong><small>Any read/write error total at or above this value is considered critical.</small></span><span class="number-input"><input id="error-threshold" type="number" min="1" max="1000000000" required><b>errors</b></span></label>
+            <label class="admin-field" for="alert-check-interval"><span><strong>Background storage check</strong><small>How often LocalSync evaluates disks for Telegram alerts.</small></span><span class="number-input"><input id="alert-check-interval" type="number" min="10" max="86400" required><b>seconds</b></span></label>
+            <div class="admin-form-actions"><p id="settings-message" class="form-message"></p><button id="save-settings" class="button primary" type="submit">Save settings</button></div>
+          </form>
+        </section>
+
+        <section class="panel admin-section">
+          <div class="panel-title"><div><p class="step">NOTIFICATIONS</p><h2>Telegram</h2><p>Send one message when a storage state changes and an optional recovery message when it returns to normal.</p></div></div>
+          <form id="telegram-form" class="admin-form">
+            <label class="admin-field" for="telegram-enabled"><span><strong>Enable Telegram notifications</strong><small>The bot token and destination chat ID must be saved first.</small></span><span class="switch"><input id="telegram-enabled" type="checkbox"><i></i></span></label>
+            <label class="admin-field admin-text-field" for="telegram-token"><span><strong>Bot API token</strong><small id="telegram-token-status">No token is saved. Create one with Telegram's @BotFather.</small></span><input id="telegram-token" type="password" maxlength="256" autocomplete="off" placeholder="Leave blank to keep the saved token"></label>
+            <label class="admin-field admin-text-field" for="telegram-chat-id"><span><strong>Chat ID</strong><small>Private/group numeric ID or a channel username such as @channelname.</small></span><input id="telegram-chat-id" maxlength="128" autocomplete="off" placeholder="Example: 123456789 or -100…"></label>
+            <label class="admin-field" for="telegram-storage-alerts"><span><strong>Storage alerts</strong><small>Temperature, wear, capacity, health, availability, and disk-error transitions.</small></span><span class="switch"><input id="telegram-storage-alerts" type="checkbox"><i></i></span></label>
+            <label class="admin-field" for="telegram-recovery"><span><strong>Recovery messages</strong><small>Notify when a warning or critical condition becomes healthy again.</small></span><span class="switch"><input id="telegram-recovery" type="checkbox"><i></i></span></label>
+            <label class="admin-field" for="telegram-sync-failures"><span><strong>Failed synchronizations</strong><small>Notify when a manual or monitored group cannot complete.</small></span><span class="switch"><input id="telegram-sync-failures" type="checkbox"><i></i></span></label>
+            <label class="admin-field" for="telegram-sync-warnings"><span><strong>Synchronization warnings</strong><small>Notify about skipped transient files and unresolved conflicts.</small></span><span class="switch"><input id="telegram-sync-warnings" type="checkbox"><i></i></span></label>
+            <label class="admin-field" for="telegram-sync-success"><span><strong>Successful changes</strong><small>Optional message after a run that actually copied, created, or removed something. No-op checks stay silent.</small></span><span class="switch"><input id="telegram-sync-success" type="checkbox"><i></i></span></label>
+            <label class="admin-field" for="telegram-clear-token"><span><strong>Remove saved bot token</strong><small>Apply this only when disconnecting the existing Telegram bot.</small></span><input id="telegram-clear-token" type="checkbox"></label>
+            <div class="admin-form-actions"><p id="telegram-message" class="form-message"></p><div class="button-row"><button id="test-telegram" class="button dark" type="button">Send test</button><button id="save-telegram" class="button primary" type="submit">Save Telegram</button></div></div>
+          </form>
+        </section>
+
+        <section class="panel admin-section">
+          <div class="panel-title"><div><p class="step">REMOTE STORAGE</p><h2>SFTP connection profiles</h2><p>Credentials are encrypted for the operating-system account running LocalSync. Every connection verifies the pinned server host key.</p></div></div>
+          <form id="remote-form" class="admin-form" novalidate>
+            <div class="admin-field remote-profile-bar"><span><strong>Saved profile</strong><small>Select a profile to edit, or create a new one.</small></span><div class="button-row"><select id="remote-profile-select"><option value="">New profile</option></select><button id="new-remote-profile" class="button dark compact" type="button">New</button></div></div>
+            <div class="remote-fields-grid">
+              <label><span>Profile name</span><input id="remote-name" maxlength="120" required placeholder="Office backup server"></label>
+              <label><span>Server</span><input id="remote-host" maxlength="255" required placeholder="backup.example.com"></label>
+              <label><span>Port</span><input id="remote-port" type="number" min="1" max="65535" value="22" required></label>
+              <label><span>Username</span><input id="remote-username" maxlength="255" required autocomplete="username"></label>
+              <label><span>Authentication</span><select id="remote-auth-type"><option value="password">Password</option><option value="private_key">Private key file</option><option value="agent">SSH agent</option></select></label>
+              <label id="remote-password-row"><span>Password</span><input id="remote-password" type="password" maxlength="1024" autocomplete="new-password" placeholder="Leave blank to keep saved password"></label>
+              <label id="remote-key-row" class="hidden"><span>Private key file on this PC</span><input id="remote-key-path" maxlength="4096" placeholder="C:\Keys\backup_ed25519"></label>
+              <label id="remote-passphrase-row" class="hidden"><span>Key passphrase</span><input id="remote-passphrase" type="password" maxlength="1024" autocomplete="new-password" placeholder="Leave blank to keep saved passphrase"></label>
+              <label><span>Connection timeout</span><span class="number-input"><input id="remote-timeout" type="number" min="3" max="120" value="15" required><b>sec</b></span></label>
+              <label><span>Retries</span><input id="remote-retries" type="number" min="0" max="10" value="2" required></label>
+              <label><span>Bandwidth limit</span><span class="number-input"><input id="remote-bandwidth" type="number" min="0" max="10000000" value="0" required><b>KB/s</b></span></label>
+            </div>
+            <label class="admin-field admin-text-field" for="remote-fingerprint"><span><strong>Server identity (SHA256 host key)</strong><small>LocalSync fills this automatically. Compare it with the server's SSH fingerprint before trusting it.</small></span><input id="remote-fingerprint" maxlength="256" placeholder="Click “Probe host key” to fill this automatically"></label>
+            <div class="admin-field remote-test-path"><span><strong>Connection test path</strong><small>Optional absolute remote directory used by the test action.</small></span><input id="remote-test-path" placeholder="/backups"></div>
+            <div class="admin-form-actions"><p id="remote-message" class="form-message"></p><div class="button-row"><button id="probe-remote-key" class="button dark" type="button">Probe host key</button><button id="test-remote" class="button dark" type="button">Save & test</button><button id="delete-remote" class="button danger-button hidden" type="button">Delete</button><button id="save-remote" class="button primary" type="submit">Save profile</button></div></div>
+          </form>
+        </section>
+
+        <section class="panel admin-section">
+          <div class="panel-title"><div><p class="step">SECURITY</p><h2>Administrator credentials</h2><p>Changing the username or password signs out every active session.</p></div></div>
+          <form id="credentials-form" class="credentials-grid">
+            <label for="admin-username"><span>Username</span><input id="admin-username" maxlength="80" autocomplete="username" required></label>
+            <label for="current-password"><span>Current password</span><input id="current-password" type="password" autocomplete="current-password" required></label>
+            <label for="new-password"><span>New password <small>(optional)</small></span><input id="new-password" type="password" minlength="8" autocomplete="new-password"></label>
+            <label for="confirm-password"><span>Confirm new password</span><input id="confirm-password" type="password" autocomplete="new-password"></label>
+            <div class="admin-form-actions credentials-action"><p id="credentials-message" class="form-message"></p><button id="save-credentials" class="button dark" type="submit">Update credentials</button></div>
+          </form>
+        </section>
+      </main>
+      <div id="toast" class="toast hidden" role="status"></div>
+    </div>
+  </body>
+</html>
