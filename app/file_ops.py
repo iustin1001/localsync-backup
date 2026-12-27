@@ -620,6 +620,14 @@ def flush_file(path: str | os.PathLike[str]) -> None:
     """Force a finished copy out of the memory cache and onto the disk."""
 
     text = extended_path(path)
+    if not IS_WINDOWS:
+        # Reading rights are enough here, so read-only copies can be flushed as well.
+        descriptor = os.open(text, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        return
     was_read_only = _make_writable(text)
     try:
         with open(text, "r+b", buffering=0) as handle:
