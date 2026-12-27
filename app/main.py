@@ -2,73 +2,96 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import asynccontextmanager
 import asyncio
 from datetime import datetime
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import time
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from . import __version__, file_ops
 from .database import Database, DatabaseError
 from .directory_browser import DirectoryBrowserError, browse_directories
-from .group_service import GroupBusyError, build_group_plan, run_saved_group
+from .errors import SyncCancelled
+from .executor import format_bytes
+from .group_service import (
+    GroupBusyError,
+    active_group_ids,
+    build_group_plan,
+    cancel_group_run,
+    run_saved_group,
+)
+from .health import group_health
+from .instance_lock import InstanceLock
+from .logging_setup import read_log_tail
 from .monitoring import MonitoringService
 from .notifications import (
     StorageAlertService,
     TelegramNotificationError,
     send_telegram_message,
 )
+from .paths import DATABASE_PATH, LOG_PATH
 from .progress import progress_tracker
+from .security import PAGE_POLICY, SECURITY_HEADERS, LoginThrottle, is_cross_site_change
 from .storage_dashboard import StorageDashboard
 from .sftp_sync import parse_sftp_uri, probe_host_key, test_sftp_connection
 from .sync_engine import (
     SyncError,
+    SyncPlan,
     execute_plan,
     normalize_group_roots,
     normalize_roots,
     plan_one_way,
     plan_two_way,
 )
+from .windows_shell import is_elevated
 
 
-APP_DIR = Path(__file__).resolve().parent
-STATIC_DIR = APP_DIR / "static"
-DEFAULT_DATABASE_PATH = APP_DIR.parent / "data" / "localsync.db"
-DATABASE_PATH = Path(os.environ.get("LOCALSYNC_DATABASE_PATH", DEFAULT_DATABASE_PATH))
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_RETURNED_ITEMS = 2500
 
 database = Database(DATABASE_PATH)
 storage_dashboard = StorageDashboard()
+login_throttle = LoginThrottle()
+started_at = time.time()
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
-    database.initialize()
-    monitor = MonitoringService(database)
-    storage_alerts = StorageAlertService(database, storage_dashboard)
-    application.state.monitoring_service = monitor
-    application.state.storage_alert_service = storage_alerts
-    monitor.start()
-    storage_alerts.start()
+    lock = InstanceLock(database.path.with_suffix(".lock"))
+    lock.acquire()
     try:
-        yield
+        file_ops.set_instance_identity(f"{platform.node()}|{database.path.resolve()}")
+        database.initialize()
+        monitor = MonitoringService(database)
+        storage_alerts = StorageAlertService(database, storage_dashboard)
+        application.state.monitoring_service = monitor
+        application.state.storage_alert_service = storage_alerts
+        monitor.start()
+        storage_alerts.start()
+        try:
+            yield
+        finally:
+            storage_alerts.stop()
+            monitor.stop()
     finally:
-        storage_alerts.stop()
-        monitor.stop()
+        lock.release()
 
 
 app = FastAPI(
     title="LocalSync",
     description="Synchronize named groups of directories on the computer running this server.",
-    version="3.0.0",
+    version=__version__,
     lifespan=lifespan,
 )
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -84,6 +107,10 @@ PUBLIC_API_PATHS = {
 
 @app.middleware("http")
 async def require_authentication(request: Request, call_next):
+    if is_cross_site_change(request.method, request.headers.get("sec-fetch-site")):
+        return JSONResponse(
+            status_code=403, content={"detail": "Requests from other websites are not allowed."}
+        )
     if request.url.path.startswith("/api/") and request.url.path not in PUBLIC_API_PATHS:
         user = database.get_session_user(request.cookies.get(SESSION_COOKIE))
         if user is None:
@@ -94,6 +121,9 @@ async def require_authentication(request: Request, call_next):
         # LocalSync is updated in place. Prevent a browser from pairing a new
         # HTML form with an older cached JavaScript bundle after a restart.
         response.headers["Cache-Control"] = "no-store, max-age=0"
+        response.headers["Content-Security-Policy"] = PAGE_POLICY
+    for name, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(name, value)
     return response
 
 
@@ -137,6 +167,10 @@ class GroupPayload(BaseModel):
     monitor_permanent: bool = True
     monitor_duration_minutes: int = Field(default=60, ge=1, le=525600)
     monitor_confirm_deletions: bool = False
+    catch_up_missed: bool = False
+    snapshot_mode: Literal["auto", "always", "off"] = "auto"
+    verify_copies: bool = False
+    versions_to_keep: int = Field(default=0, ge=0, le=365)
 
     @field_validator("name")
     @classmethod
@@ -224,17 +258,41 @@ class AdminSettingsPayload(BaseModel):
     preview_timeout_seconds: int = Field(ge=10, le=3600)
     storage_temperature_warning_c: int = Field(default=55, ge=20, le=100)
     storage_temperature_critical_c: int = Field(default=65, ge=21, le=110)
+    storage_temperature_ssd_warning_c: int = Field(default=55, ge=20, le=100)
+    storage_temperature_ssd_critical_c: int = Field(default=65, ge=21, le=110)
+    storage_temperature_hdd_warning_c: int = Field(default=55, ge=20, le=100)
+    storage_temperature_hdd_critical_c: int = Field(default=65, ge=21, le=110)
     storage_wear_warning_percent: int = Field(default=80, ge=1, le=99)
     storage_wear_critical_percent: int = Field(default=95, ge=2, le=100)
     storage_used_warning_percent: int = Field(default=90, ge=1, le=99)
     storage_used_critical_percent: int = Field(default=97, ge=2, le=100)
     storage_error_warning_count: int = Field(default=1, ge=1, le=1000000000)
     storage_alert_check_interval_seconds: int = Field(default=60, ge=10, le=86400)
+    retry_attempts: int = Field(default=3, ge=0, le=10)
+    retry_delay_minutes: int = Field(default=10, ge=1, le=1440)
+    lock_wait_seconds: int = Field(default=60, ge=0, le=1800)
+    mirror_delete_limit_percent: int = Field(default=50, ge=1, le=100)
+    alert_repeat_hours: int = Field(default=24, ge=0, le=720)
+    database_backups_to_keep: int = Field(default=7, ge=0, le=365)
 
     @model_validator(mode="after")
     def validate_storage_thresholds(self):
         pairs = [
-            (self.storage_temperature_warning_c, self.storage_temperature_critical_c, "temperature"),
+            (
+                self.storage_temperature_ssd_warning_c,
+                self.storage_temperature_ssd_critical_c,
+                "SSD temperature",
+            ),
+            (
+                self.storage_temperature_hdd_warning_c,
+                self.storage_temperature_hdd_critical_c,
+                "HDD temperature",
+            ),
+            (
+                self.storage_temperature_warning_c,
+                self.storage_temperature_critical_c,
+                "other-disk temperature",
+            ),
             (self.storage_wear_warning_percent, self.storage_wear_critical_percent, "wear"),
             (self.storage_used_warning_percent, self.storage_used_critical_percent, "used-space"),
         ]
@@ -341,8 +399,44 @@ def admin_page() -> FileResponse:
 
 
 @app.get("/api/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+def health(request: Request, response: Response) -> dict[str, str]:
+    """Report whether backups can run, not merely whether the web server answers."""
+
+    monitor = getattr(request.app.state, "monitoring_service", None)
+    try:
+        database.setup_required()
+        healthy = monitor is not None and monitor.healthy
+    except Exception:
+        healthy = False
+    if not healthy:
+        response.status_code = 503
+    return {"status": "ok" if healthy else "degraded", "version": __version__}
+
+
+@app.get("/api/system")
+def system_status(request: Request) -> dict[str, Any]:
+    monitor: MonitoringService = request.app.state.monitoring_service
+    system_drive = os.environ.get("SystemDrive", "C:") + "\\" if os.name == "nt" else "/"
+    problem = monitor.provider.unavailable_reason(system_drive)
+    return {
+        "version": __version__,
+        "started_at": started_at,
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "elevated": is_elevated(),
+        "scheduler_healthy": monitor.healthy,
+        "snapshots_available": problem is None,
+        "snapshots_problem": problem,
+        "active_group_ids": sorted(active_group_ids()),
+        "database_bytes": database.path.stat().st_size,
+        "last_database_backup_at": database.latest_backup_at(),
+        "log_path": str(LOG_PATH),
+    }
+
+
+@app.get("/api/admin/log")
+def service_log(lines: int = Query(default=200, ge=10, le=2000)) -> dict[str, Any]:
+    return {"path": str(LOG_PATH), "lines": read_log_tail(LOG_PATH, lines)}
 
 
 def _set_session_cookie(response: Response, token: str, duration_hours: int) -> None:
@@ -383,10 +477,20 @@ def setup_admin(payload: CredentialsPayload, response: Response):
 
 
 @app.post("/api/auth/login")
-def login(payload: CredentialsPayload, response: Response):
+def login(payload: CredentialsPayload, request: Request, response: Response):
+    client = request.client.host if request.client else "unknown"
+    wait = login_throttle.seconds_to_wait(client)
+    if wait:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many failed attempts. Try again in {wait} seconds.",
+            headers={"Retry-After": str(wait)},
+        )
     user = database.authenticate_admin(payload.username, payload.password)
     if user is None:
+        login_throttle.failed(client)
         raise HTTPException(status_code=401, detail="Invalid username or password.")
+    login_throttle.succeeded(client)
     duration = database.get_settings()["session_duration_hours"]
     token = database.create_session(user["id"], duration)
     _set_session_cookie(response, token, duration)
@@ -403,6 +507,7 @@ def logout(request: Request, response: Response) -> None:
 def app_config():
     settings = database.get_settings()
     return {
+        "version": __version__,
         "default_history_page_size": settings["default_history_page_size"],
         "default_monitor_interval_seconds": settings["default_monitor_interval_seconds"],
         "preview_timeout_seconds": settings["preview_timeout_seconds"],
@@ -416,7 +521,8 @@ def admin_settings():
 
 @app.put("/api/admin/settings")
 def update_admin_settings(payload: AdminSettingsPayload):
-    return database.update_settings(payload.model_dump())
+    # Settings an older client does not know about keep their current value.
+    return database.update_settings(payload.model_dump(exclude_unset=True))
 
 
 @app.get("/api/admin/telegram")
@@ -564,9 +670,14 @@ def _validate_group_paths(payload: GroupPayload) -> None:
             raise SyncError(f"SFTP endpoint {parsed[0]} does not exist.")
 
 
+def _with_health(group: dict[str, Any], active: set[int]) -> dict[str, Any]:
+    return {**group, "health": group_health(group, time.time(), active=group["id"] in active)}
+
+
 @app.get("/api/groups")
 def list_groups() -> list[dict[str, object]]:
-    return database.list_groups()
+    active = active_group_ids()
+    return [_with_health(group, active) for group in database.list_groups()]
 
 
 @app.get("/api/storage")
@@ -581,7 +692,7 @@ def storage_status(refresh: bool = False):
 def create_group(payload: GroupPayload):
     try:
         _validate_group_paths(payload)
-        return database.create_group(payload.model_dump())
+        return _with_health(database.create_group(payload.model_dump()), active_group_ids())
     except (SyncError, DatabaseError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -591,7 +702,7 @@ def get_group(group_id: int):
     group = database.get_group(group_id)
     if group is None:
         raise HTTPException(status_code=404, detail="Synchronization group was not found.")
-    return group
+    return _with_health(group, active_group_ids())
 
 
 @app.put("/api/groups/{group_id}")
@@ -601,15 +712,38 @@ def update_group(group_id: int, payload: GroupPayload):
         group = database.update_group(group_id, payload.model_dump())
         if group is None:
             raise HTTPException(status_code=404, detail="Synchronization group was not found.")
-        return group
+        return _with_health(group, active_group_ids())
     except (SyncError, DatabaseError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.delete("/api/groups/{group_id}", status_code=204)
 def delete_group(group_id: int) -> None:
+    if group_id in active_group_ids():
+        raise HTTPException(
+            status_code=409, detail="This group is synchronizing. Stop the run before deleting it."
+        )
     if not database.delete_group(group_id):
         raise HTTPException(status_code=404, detail="Synchronization group was not found.")
+
+
+def _space_warnings(plan: SyncPlan) -> list[str]:
+    """Point out destinations that may be too small before anything is copied."""
+
+    needed: Counter[str] = Counter()
+    for operation in plan.operations:
+        root = operation.destination_root
+        if operation.action == "copy" and root and parse_sftp_uri(root) is None:
+            needed[root] += operation.size
+    warnings = []
+    for root, size in needed.items():
+        available = file_ops.free_bytes(root)
+        if available is not None and size > available:
+            warnings.append(
+                f"{root} has {format_bytes(available)} free, but up to {format_bytes(size)} "
+                "will be written."
+            )
+    return warnings
 
 
 def _plan_response(
@@ -632,6 +766,8 @@ def _plan_response(
         "items_omitted": max(0, len(plan.operations) - len(returned_operations))
         + max(0, len(plan.conflicts) - len(returned_conflicts)),
         "warnings": warnings or [],
+        "failures": [problem.to_dict() for problem in plan.problems],
+        "status": "preview" if dry_run else "success",
     }
 
 
@@ -645,26 +781,71 @@ def preview_group(group_id: int):
         roots_a, roots_b, plan = build_group_plan(
             group, database=database, deadline=time.monotonic() + timeout
         )
-        return _plan_response(roots_a, roots_b, plan, dry_run=True)
+        return _plan_response(
+            roots_a, roots_b, plan, dry_run=True, warnings=_space_warnings(plan)
+        )
     except SyncError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/groups/{group_id}/sync")
-def sync_group(group_id: int, request: RunRequest):
+def sync_group(group_id: int, payload: RunRequest, request: Request):
+    """Run a previewed group and answer when it is finished."""
+
     try:
-        _, roots_a, roots_b, plan, warnings = run_saved_group(
+        result = run_saved_group(
             database,
             group_id,
             trigger_type="manual",
-            confirm_deletions=request.confirm_deletions,
+            confirm_deletions=payload.confirm_deletions,
+            provider=request.app.state.monitoring_service.provider,
         )
-        return _plan_response(roots_a, roots_b, plan, dry_run=False, warnings=warnings)
-    except GroupBusyError as exc:
+        response = _plan_response(
+            result.roots_a, result.roots_b, result.plan, dry_run=False, warnings=result.warnings
+        )
+        completed = result.completed
+        response.update(
+            status=result.status,
+            summary=result.summary,
+            operations=completed[:MAX_RETURNED_ITEMS],
+            failures=result.failures,
+            items_omitted=max(0, len(completed) - MAX_RETURNED_ITEMS)
+            + max(0, len(result.plan.conflicts) - MAX_RETURNED_ITEMS),
+        )
+        return response
+    except (GroupBusyError, SyncCancelled) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except SyncError as exc:
         status = 404 if "not found" in str(exc).lower() else 400
         raise HTTPException(status_code=status, detail=str(exc)) from exc
+
+
+@app.post("/api/groups/{group_id}/run", status_code=202)
+def run_group_now(group_id: int, request: Request) -> dict[str, bool]:
+    """Start a run in the background with the permissions saved for automatic runs."""
+
+    group = database.get_group(group_id)
+    if group is None:
+        raise HTTPException(status_code=404, detail="Synchronization group was not found.")
+    if group["delete_extras"] and not group["monitor_confirm_deletions"]:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "This group mirrors deletions. Select Preview and confirm them, or allow "
+                "automatic mirror deletions in the monitoring settings."
+            ),
+        )
+    monitor: MonitoringService = request.app.state.monitoring_service
+    if group_id in active_group_ids() or not monitor.run_now(group_id):
+        raise HTTPException(status_code=409, detail="This group is already synchronizing.")
+    return {"queued": True}
+
+
+@app.post("/api/groups/{group_id}/cancel", status_code=202)
+def cancel_group(group_id: int) -> dict[str, bool]:
+    if not cancel_group_run(group_id):
+        raise HTTPException(status_code=409, detail="This group is not synchronizing.")
+    return {"stopping": True}
 
 
 @app.get("/api/groups/{group_id}/progress")

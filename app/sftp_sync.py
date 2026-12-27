@@ -11,12 +11,14 @@ from pathlib import Path, PurePosixPath
 import socket
 import stat
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 from uuid import uuid4
 
 import paramiko
 
+from . import file_ops
+from .errors import CancelToken, RemoteUnavailable
 from .sync_engine import (
     DirectorySnapshot,
     SyncError,
@@ -117,10 +119,14 @@ def connect_sftp(endpoint: dict[str, Any]) -> tuple[paramiko.SSHClient, paramiko
             auth_timeout=int(endpoint.get("timeout_seconds", 15)),
         )
         return client, client.open_sftp()
-    except (OSError, paramiko.SSHException) as exc:
+    except (OSError, EOFError, paramiko.SSHException) as exc:
         client.close()
-        raise SyncError(
-            f"Could not connect to SFTP endpoint '{endpoint.get('name', endpoint['host'])}': {exc}"
+        network_problem = isinstance(exc, (OSError, EOFError)) or type(exc) is paramiko.SSHException
+        pinned_key_problem = "host key" in str(exc)
+        raise RemoteUnavailable(
+            f"Could not connect to SFTP endpoint '{endpoint.get('name', endpoint['host'])}': "
+            f"{str(exc) or type(exc).__name__}",
+            retryable=network_problem and not pinned_key_problem,
         ) from exc
 
 
@@ -164,6 +170,8 @@ def _remote_snapshot(
         for entry in entries:
             _check_deadline(deadline)
             relative = posixpath.join(relative_parent, entry.filename) if relative_parent else entry.filename
+            if file_ops.is_internal_name(entry.filename):
+                continue
             if _matches_exclusion(relative, exclusions) or stat.S_ISLNK(entry.st_mode):
                 continue
             absolute = posixpath.join(current, entry.filename)
@@ -175,6 +183,15 @@ def _remote_snapshot(
 
     walk(root)
     return result
+
+
+def _is_unreadable(relative: str, unreadable: set[str]) -> bool:
+    """Return whether an item lies in a source folder that could not be read."""
+
+    path = PurePosixPath(relative)
+    return bool(unreadable) and any(
+        str(candidate) in unreadable for candidate in (path, *path.parents)
+    )
 
 
 def plan_sftp_one_way(
@@ -207,7 +224,14 @@ def plan_sftp_one_way(
         relative = sorted(type_conflicts)[0]
         raise SyncError(f"SFTP file/folder type conflict at '{relative}'.")
 
-    plan = SyncPlan(remote_contexts={target_id: {"endpoint": endpoint, "root": remote_root}})
+    root_uri = make_sftp_uri(endpoint["id"], remote_root)
+    unreadable = {problem.relative_path for problem in source.problems}
+    plan = SyncPlan(
+        remote_contexts={target_id: {"endpoint": endpoint, "root": remote_root}},
+        problems=list(source.problems),
+        destination_files={root_uri: len(remote.files)},
+        source_is_empty=source.is_empty,
+    )
     for relative in sorted(source.directories - remote.directories):
         remote_path = posixpath.join(remote_root, relative)
         plan.operations.append(
@@ -219,6 +243,7 @@ def plan_sftp_one_way(
                 transport="sftp",
                 target_id=target_id,
                 remote_path=remote_path,
+                destination_root=root_uri,
             )
         )
     for relative, source_file in sorted(source.files.items()):
@@ -239,10 +264,13 @@ def plan_sftp_one_way(
                     transport="sftp",
                     target_id=target_id,
                     remote_path=remote_path,
+                    destination_root=root_uri,
                 )
             )
     if delete_extras:
         for relative in sorted(set(remote.files) - set(source.files)):
+            if _is_unreadable(relative, unreadable):
+                continue
             remote_path = posixpath.join(remote_root, relative)
             plan.operations.append(
                 SyncOperation(
@@ -254,12 +282,15 @@ def plan_sftp_one_way(
                     transport="sftp",
                     target_id=target_id,
                     remote_path=remote_path,
+                    destination_root=root_uri,
                 )
             )
         for relative in sorted(
             remote.directories - source.directories,
             key=lambda value: (-value.count("/"), value),
         ):
+            if _is_unreadable(relative, unreadable):
+                continue
             remote_path = posixpath.join(remote_root, relative)
             plan.operations.append(
                 SyncOperation(
@@ -270,6 +301,7 @@ def plan_sftp_one_way(
                     transport="sftp",
                     target_id=target_id,
                     remote_path=remote_path,
+                    destination_root=root_uri,
                 )
             )
     return plan
@@ -304,9 +336,16 @@ def plan_sftp_to_many(
         sftp.close()
         client.close()
 
-    plan = SyncPlan(remote_contexts={target_id: {"endpoint": endpoint, "root": remote_root}})
+    plan = SyncPlan(
+        remote_contexts={target_id: {"endpoint": endpoint, "root": remote_root}},
+        source_is_empty=not remote.files and not remote.directories,
+    )
     for destination_root in destination_roots:
         local = snapshot(destination_root, exclusions, deadline=deadline)
+        root_text = str(destination_root)
+        plan.problems.extend(local.problems)
+        plan.leftovers.extend(local.leftovers)
+        plan.destination_files[root_text] = len(local.files)
         type_conflicts = (set(remote.files) & local.directories) | (
             remote.directories & set(local.files)
         )
@@ -321,6 +360,7 @@ def plan_sftp_to_many(
                     relative,
                     destination=str(destination_root / relative),
                     reason="missing local directory",
+                    destination_root=root_text,
                 )
             )
         for relative, remote_file in sorted(remote.files.items()):
@@ -341,6 +381,7 @@ def plan_sftp_to_many(
                         transport="sftp",
                         target_id=target_id,
                         remote_path=remote_path,
+                        destination_root=root_text,
                     )
                 )
         if delete_extras:
@@ -353,6 +394,7 @@ def plan_sftp_to_many(
                         destination=str(local_file.path),
                         size=local_file.size,
                         reason="not present in SFTP source",
+                        destination_root=root_text,
                     )
                 )
             for relative in sorted(
@@ -365,15 +407,43 @@ def plan_sftp_to_many(
                         relative,
                         destination=str(destination_root / relative),
                         reason="not present in SFTP source",
+                        destination_root=root_text,
                     )
                 )
     return plan
 
 
+def _remote_temporary(remote_path: str) -> str:
+    folder, name = posixpath.split(remote_path)
+    return posixpath.join(folder, f".{name[:180]}.localsync-{uuid4().hex}.tmp")
+
+
+def _place_download(_operation: SyncOperation, temporary: Path, destination: Path) -> bool:
+    try:
+        file_ops.replace_file(temporary, destination)
+    finally:
+        file_ops.discard_temporary(temporary)
+    return True
+
+
 class SFTPExecutionPool:
-    def __init__(self, contexts: dict[int, dict[str, object]]):
+    """Reuse one connection per server for all operations of a run."""
+
+    def __init__(
+        self,
+        contexts: dict[int, dict[str, object]],
+        *,
+        read_path: Callable[[str], str] | None = None,
+        place: Callable[[SyncOperation, Path, Path], bool] = _place_download,
+        cancel: CancelToken | None = None,
+        bytes_progress: Callable[[int], None] | None = None,
+    ):
         self.contexts = contexts
         self.connections: dict[int, tuple[paramiko.SSHClient, paramiko.SFTPClient]] = {}
+        self._read_path = read_path or (lambda source: source)
+        self._place = place
+        self._cancel = cancel or CancelToken()
+        self._bytes_progress = bytes_progress
 
     def close(self) -> None:
         for client, sftp in self.connections.values():
@@ -420,14 +490,62 @@ class SFTPExecutionPool:
         for attempt in range(retries + 1):
             try:
                 return self._execute_once(operation)
+            except RemoteUnavailable as exc:
+                last_error = exc
+                if not exc.retryable:
+                    raise
             except (OSError, EOFError, paramiko.SSHException) as exc:
                 last_error = exc
                 self._discard(operation.target_id)
-                if attempt < retries:
-                    time.sleep(min(2**attempt, 4))
+            if attempt < retries:
+                self._cancel.wait(min(2**attempt, 4))
+        if isinstance(last_error, RemoteUnavailable):
+            raise last_error
         raise SyncError(
             f"SFTP {operation.action} failed for '{operation.relative_path}' after {retries + 1} attempt(s): {last_error}"
         )
+
+    @staticmethod
+    def _rename_without_overwrite(
+        sftp: paramiko.SFTPClient, temporary: str, remote_path: str
+    ) -> None:
+        """Replace a file on a server that cannot overwrite during a rename.
+
+        The old file keeps existing under another name until the new one is in
+        place, so losing the connection in between never loses both copies.
+        """
+
+        previous = _remote_temporary(remote_path)
+        try:
+            sftp.rename(remote_path, previous)
+        except FileNotFoundError:
+            sftp.rename(temporary, remote_path)
+            return
+        try:
+            sftp.rename(temporary, remote_path)
+        except OSError:
+            sftp.rename(previous, remote_path)
+            raise
+        sftp.remove(previous)
+
+    def _transfer_callback(self, target_id: int) -> Callable[[int, int], None]:
+        """Report progress, honour the bandwidth limit, and allow stopping mid-file."""
+
+        started = time.monotonic()
+        limit_kbps = int(self.contexts[target_id]["endpoint"].get("bandwidth_limit_kbps", 0))
+
+        def callback(transferred: int, _total: int) -> None:
+            self._cancel.raise_if_cancelled()
+            if self._bytes_progress is not None:
+                self._bytes_progress(transferred)
+            if limit_kbps <= 0:
+                return
+            expected = transferred / (limit_kbps * 1024)
+            delay = expected - (time.monotonic() - started)
+            if delay > 0:
+                self._cancel.wait(min(delay, 1))
+
+        return callback
 
     def _execute_once(self, operation: SyncOperation) -> tuple[bool, list[str]]:
         assert operation.target_id is not None and operation.remote_path
@@ -444,76 +562,28 @@ class SFTPExecutionPool:
         if operation.action == "copy":
             assert operation.source is not None
             if parse_sftp_uri(operation.source):
-                destination = Path(operation.destination or "")
-                _ensure_no_linked_parent(destination)
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                temporary = destination.with_name(
-                    f".{destination.name}.localsync-{uuid4().hex}.tmp"
-                )
-                started = time.monotonic()
-                limit_kbps = int(
-                    self.contexts[operation.target_id]["endpoint"].get(
-                        "bandwidth_limit_kbps", 0
-                    )
-                )
-
-                def throttle_download(transferred: int, _total: int) -> None:
-                    if limit_kbps <= 0:
-                        return
-                    expected = transferred / (limit_kbps * 1024)
-                    delay = expected - (time.monotonic() - started)
-                    if delay > 0:
-                        time.sleep(min(delay, 1))
-
-                try:
-                    attributes = sftp.stat(remote_path)
-                    if stat.S_ISLNK(attributes.st_mode) or not stat.S_ISREG(attributes.st_mode):
-                        return False, [f"Skipped non-regular remote file: {remote_path}"]
-                    sftp.get(remote_path, str(temporary), callback=throttle_download)
-                    os.utime(
-                        temporary,
-                        (float(attributes.st_atime), float(attributes.st_mtime)),
-                    )
-                    os.replace(temporary, destination)
-                finally:
-                    temporary.unlink(missing_ok=True)
-                return True, warnings
+                return self._download(operation, sftp)
             source = Path(operation.source)
-            if not source.is_file() or source.is_symlink():
+            read_path = self._read_path(operation.source)
+            if not os.path.isfile(read_path) or file_ops.is_link_like(read_path):
                 return False, [f"Transient source was unavailable and will be retried: {source}"]
             self._mkdir_p(sftp, posixpath.dirname(remote_path))
-            temporary = posixpath.join(
-                posixpath.dirname(remote_path),
-                f".{posixpath.basename(remote_path)}.localsync-{uuid4().hex}.tmp",
-            )
-            started = time.monotonic()
-            limit_kbps = int(
-                self.contexts[operation.target_id]["endpoint"].get("bandwidth_limit_kbps", 0)
-            )
-
-            def throttle(transferred: int, _total: int) -> None:
-                if limit_kbps <= 0:
-                    return
-                expected = transferred / (limit_kbps * 1024)
-                delay = expected - (time.monotonic() - started)
-                if delay > 0:
-                    time.sleep(min(delay, 1))
-
+            temporary = _remote_temporary(remote_path)
             try:
-                sftp.put(str(source), temporary, callback=throttle, confirm=True)
-                source_stat = source.stat()
+                source_stat = os.stat(read_path)
+                with file_ops.open_shared(read_path) as handle:
+                    sftp.putfo(
+                        handle,
+                        temporary,
+                        file_size=source_stat.st_size,
+                        callback=self._transfer_callback(operation.target_id),
+                        confirm=True,
+                    )
                 sftp.utime(temporary, (source_stat.st_atime, source_stat.st_mtime))
                 try:
                     sftp.posix_rename(temporary, remote_path)
-                except (OSError, IOError):
-                    try:
-                        sftp.remove(remote_path)
-                    except FileNotFoundError:
-                        pass
-                    sftp.rename(temporary, remote_path)
-                    warnings.append(
-                        f"The SFTP server lacks atomic overwrite support for {operation.relative_path}."
-                    )
+                except OSError:
+                    self._rename_without_overwrite(sftp, temporary, remote_path)
             finally:
                 try:
                     sftp.remove(temporary)
@@ -536,3 +606,26 @@ class SFTPExecutionPool:
             except OSError:
                 return False, [f"Remote directory was not empty and was kept: {remote_path}"]
         raise SyncError(f"Unsupported SFTP action: {operation.action}")
+
+    def _download(
+        self, operation: SyncOperation, sftp: paramiko.SFTPClient
+    ) -> tuple[bool, list[str]]:
+        assert operation.target_id is not None and operation.remote_path
+        destination = Path(operation.destination or "")
+        _ensure_no_linked_parent(destination)
+        attributes = sftp.stat(operation.remote_path)
+        if stat.S_ISLNK(attributes.st_mode) or not stat.S_ISREG(attributes.st_mode):
+            return False, [f"Skipped non-regular remote file: {operation.remote_path}"]
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary = file_ops.new_temporary(destination)
+        try:
+            sftp.get(
+                operation.remote_path,
+                str(temporary),
+                callback=self._transfer_callback(operation.target_id),
+            )
+            os.utime(temporary, (float(attributes.st_atime), float(attributes.st_mtime)))
+        except BaseException:
+            file_ops.discard_temporary(temporary)
+            raise
+        return self._place(operation, temporary, destination), []

@@ -92,6 +92,37 @@ def test_existing_database_is_migrated_with_calendar_defaults(tmp_path: Path) ->
     assert group["monitor_time"] == "02:00"
 
 
+def test_temperature_threshold_migration_inherits_customized_legacy_values(
+    tmp_path: Path,
+) -> None:
+    database = Database(tmp_path / "temperature-settings.db")
+    database.initialize()
+    database.update_settings(
+        {
+            "storage_temperature_warning_c": 43,
+            "storage_temperature_critical_c": 57,
+        }
+    )
+    with database.connect() as connection:
+        connection.execute(
+            "DELETE FROM app_settings WHERE key IN (?, ?, ?, ?)",
+            (
+                "storage_temperature_ssd_warning_c",
+                "storage_temperature_ssd_critical_c",
+                "storage_temperature_hdd_warning_c",
+                "storage_temperature_hdd_critical_c",
+            ),
+        )
+
+    database.initialize()
+    settings = database.get_settings()
+
+    assert settings["storage_temperature_ssd_warning_c"] == 43
+    assert settings["storage_temperature_ssd_critical_c"] == 57
+    assert settings["storage_temperature_hdd_warning_c"] == 43
+    assert settings["storage_temperature_hdd_critical_c"] == 57
+
+
 def test_deleting_group_also_deletes_its_history(tmp_path: Path) -> None:
     source = tmp_path / "source"
     destination = tmp_path / "destination"

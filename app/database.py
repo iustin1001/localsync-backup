@@ -2,17 +2,35 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import hmac
 import json
+import logging
 from datetime import datetime, time as clock_time, timedelta
 from pathlib import Path
 import secrets
 import sqlite3
 import time
-from typing import Any
+from typing import Any, Iterator
 
 from .secret_store import SecretStoreError, protect_secret, unprotect_secret
+from .shadow_copy import ShadowCopy
+
+
+logger = logging.getLogger("localsync.database")
+
+SCHEMA_VERSION = 4
+BACKUP_DIRECTORY = "backups"
+COMPLETED_STATUSES = {"success", "warning", "no_change"}
+FAILED_STATUSES = {"failed", "partial", "interrupted"}
+# Repeated checks slow down to this pace while a frequently checked group is failing.
+MAX_FAILING_INTERVAL_SECONDS = 300
+# Lists never need the stored details, which can be megabytes per run.
+RUN_LIST_COLUMNS = (
+    "id, group_id, group_name, trigger_type, status, started_at, finished_at, "
+    "summary_json, message, attempt"
+)
 
 
 class DatabaseError(Exception):
@@ -48,15 +66,86 @@ class Database:
     def __init__(self, path: Path):
         self.path = path
 
-    def connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        """Open a connection, commit on success, roll back on error, and always close it."""
+
         connection = sqlite3.connect(self.path, timeout=30)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA busy_timeout = 30000")
-        return connection
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("PRAGMA busy_timeout = 30000")
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
+    @property
+    def backup_directory(self) -> Path:
+        return self.path.parent / BACKUP_DIRECTORY
+
+    def _prepare_existing_file(self) -> int:
+        """Check an existing database and save a copy before changing its structure."""
+
+        if not self.path.exists() or self.path.stat().st_size == 0:
+            return SCHEMA_VERSION
+        try:
+            with self.connect() as connection:
+                version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+                result = connection.execute("PRAGMA quick_check(1)").fetchone()[0]
+        except sqlite3.DatabaseError as exc:
+            result = str(exc)
+            version = 0
+        if result != "ok":
+            raise DatabaseError(
+                f"The database {self.path} is damaged ({result}). Stop LocalSync, move the file "
+                f"away, and copy the newest file from {self.backup_directory} to its place."
+            )
+        if version > SCHEMA_VERSION:
+            raise DatabaseError(
+                "This database was created by a newer LocalSync version. Install that version, "
+                f"or restore a copy from {self.backup_directory}."
+            )
+        if version < SCHEMA_VERSION:
+            saved = self.create_backup(label=f"before-v{SCHEMA_VERSION}")
+            logger.info("Saved a copy of the database before upgrading it: %s", saved)
+        return version
+
+    def create_backup(self, *, label: str = "", keep: int | None = None) -> Path:
+        """Write a consistent copy of the database and prune old automatic copies."""
+
+        self.backup_directory.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        prefix = f"{self.path.stem}-{label}-" if label else f"{self.path.stem}-auto-"
+        target = self.backup_directory / f"{prefix}{stamp}.db"
+        unfinished = target.with_suffix(".partial")
+        unfinished.unlink(missing_ok=True)
+        try:
+            with self.connect() as connection:
+                copy = sqlite3.connect(unfinished)
+                try:
+                    connection.backup(copy)
+                    if copy.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
+                        raise DatabaseError("The new database backup is not readable.")
+                finally:
+                    copy.close()
+            unfinished.replace(target)
+        finally:
+            unfinished.unlink(missing_ok=True)
+        if keep is not None and not label:
+            for old in sorted(self.backup_directory.glob(f"{prefix}*.db"), reverse=True)[max(1, keep):]:
+                old.unlink(missing_ok=True)
+        return target
+
+    def latest_backup_at(self) -> float | None:
+        times = [
+            path.stat().st_mtime for path in self.backup_directory.glob(f"{self.path.stem}-*.db")
+        ]
+        return max(times, default=None)
 
     def initialize(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        previous_version = self._prepare_existing_file()
         with self.connect() as connection:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript(
@@ -163,6 +252,12 @@ class Database:
                     updated_at REAL NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS shadow_copies (
+                    id TEXT PRIMARY KEY,
+                    volume TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_sync_groups_due
                     ON sync_groups(monitoring_enabled, next_run_at);
                 CREATE INDEX IF NOT EXISTS idx_sync_runs_group
@@ -171,6 +266,24 @@ class Database:
                     ON auth_sessions(token_hash, expires_at);
                 """
             )
+            for column, definition in {
+                "snapshot_mode": "TEXT NOT NULL DEFAULT 'auto'",
+                "verify_copies": "INTEGER NOT NULL DEFAULT 0",
+                "versions_to_keep": "INTEGER NOT NULL DEFAULT 0",
+                "catch_up_missed": "INTEGER NOT NULL DEFAULT 0",
+                "retry_at": "REAL",
+                "retry_count": "INTEGER NOT NULL DEFAULT 0",
+                "last_status": "TEXT",
+                "last_finished_at": "REAL",
+                "last_success_at": "REAL",
+                "consecutive_failures": "INTEGER NOT NULL DEFAULT 0",
+                "alert_level": "TEXT NOT NULL DEFAULT 'ok'",
+                "alert_signature": "TEXT NOT NULL DEFAULT ''",
+                "alert_sent_at": "REAL",
+            }.items():
+                self._ensure_column(connection, "sync_groups", column, definition)
+            self._ensure_column(connection, "sync_runs", "failures_json", "TEXT")
+            self._ensure_column(connection, "sync_runs", "attempt", "INTEGER NOT NULL DEFAULT 1")
             self._ensure_column(connection, "sync_runs", "operations_json", "TEXT")
             self._ensure_column(connection, "sync_runs", "conflicts_json", "TEXT")
             self._ensure_column(connection, "sync_runs", "warnings_json", "TEXT")
@@ -228,10 +341,32 @@ class Database:
                 "storage_used_critical_percent": "97",
                 "storage_error_warning_count": "1",
                 "storage_alert_check_interval_seconds": "60",
+                "retry_attempts": "3",
+                "retry_delay_minutes": "10",
+                "lock_wait_seconds": "60",
+                "mirror_delete_limit_percent": "50",
+                "alert_repeat_hours": "24",
+                "database_backups_to_keep": "7",
             }
             connection.executemany(
                 "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)",
                 defaults.items(),
+            )
+            # Preserve an installation's existing temperature policy when the
+            # per-media-type settings are introduced.  Fresh databases inherit
+            # the defaults above; upgraded databases inherit any values the
+            # administrator already chose for the former global setting.
+            connection.executemany(
+                """
+                INSERT OR IGNORE INTO app_settings (key, value)
+                SELECT ?, value FROM app_settings WHERE key = ?
+                """,
+                [
+                    ("storage_temperature_ssd_warning_c", "storage_temperature_warning_c"),
+                    ("storage_temperature_ssd_critical_c", "storage_temperature_critical_c"),
+                    ("storage_temperature_hdd_warning_c", "storage_temperature_warning_c"),
+                    ("storage_temperature_hdd_critical_c", "storage_temperature_critical_c"),
+                ],
             )
             connection.execute(
                 """
@@ -243,6 +378,9 @@ class Database:
                 """,
                 (time.time(),),
             )
+            if previous_version < 4:
+                self._derive_group_state(connection)
+            connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         self.cleanup_old_runs()
         self.cleanup_expired_sessions()
 
@@ -255,6 +393,36 @@ class Database:
         }
         if column not in existing:
             connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+    @staticmethod
+    def _derive_group_state(connection: sqlite3.Connection) -> None:
+        """Fill the new per-group status from the run history of an older version."""
+
+        connection.execute(
+            """
+            UPDATE sync_groups SET
+                last_status = (
+                    SELECT status FROM sync_runs WHERE group_id = sync_groups.id
+                    ORDER BY started_at DESC LIMIT 1
+                ),
+                last_finished_at = (
+                    SELECT finished_at FROM sync_runs WHERE group_id = sync_groups.id
+                    ORDER BY started_at DESC LIMIT 1
+                ),
+                last_success_at = (
+                    SELECT MAX(finished_at) FROM sync_runs
+                    WHERE group_id = sync_groups.id AND status IN ('success', 'warning')
+                )
+            """
+        )
+        # Older versions reported every failure at once, so a recovery is worth reporting too.
+        connection.execute(
+            """
+            UPDATE sync_groups SET alert_level = 'failed', consecutive_failures = 1,
+                alert_sent_at = last_finished_at
+            WHERE last_status = 'failed'
+            """
+        )
 
     @staticmethod
     def _hash_password(password: str, salt: bytes) -> str:
@@ -642,8 +810,9 @@ class Database:
                         monitoring_enabled, monitor_schedule_type, monitor_weekdays_json,
                         monitor_time, monitor_interval_seconds, monitor_permanent,
                         monitor_duration_minutes, monitor_confirm_deletions,
+                        snapshot_mode, verify_copies, versions_to_keep, catch_up_missed,
                         monitor_started_at, next_run_at, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         payload["name"],
@@ -659,6 +828,7 @@ class Database:
                         int(payload["monitor_permanent"]),
                         payload["monitor_duration_minutes"],
                         int(payload["monitor_confirm_deletions"]),
+                        *self._reliability_values(payload),
                         monitor_started_at,
                         next_run_at,
                         now,
@@ -686,7 +856,9 @@ class Database:
                         monitor_schedule_type = ?, monitor_weekdays_json = ?, monitor_time = ?,
                         monitor_interval_seconds = ?, monitor_permanent = ?,
                         monitor_duration_minutes = ?, monitor_confirm_deletions = ?,
-                        monitor_started_at = ?, next_run_at = ?, updated_at = ?
+                        snapshot_mode = ?, verify_copies = ?, versions_to_keep = ?,
+                        catch_up_missed = ?, monitor_started_at = ?, next_run_at = ?,
+                        retry_at = NULL, retry_count = 0, updated_at = ?
                     WHERE id = ?
                     """,
                     (
@@ -703,6 +875,7 @@ class Database:
                         int(payload["monitor_permanent"]),
                         payload["monitor_duration_minutes"],
                         int(payload["monitor_confirm_deletions"]),
+                        *self._reliability_values(payload),
                         monitor_started_at,
                         next_run_at,
                         now,
@@ -715,6 +888,15 @@ class Database:
         except sqlite3.IntegrityError as exc:
             raise DatabaseError("A group with this name or path combination already exists.") from exc
         return self.get_group(group_id)
+
+    @staticmethod
+    def _reliability_values(payload: dict[str, Any]) -> tuple[str, int, int, int]:
+        return (
+            payload.get("snapshot_mode", "auto"),
+            int(payload.get("verify_copies", False)),
+            int(payload.get("versions_to_keep", 0)),
+            int(payload.get("catch_up_missed", False)),
+        )
 
     @staticmethod
     def _replace_paths(
@@ -774,6 +956,16 @@ class Database:
             "monitor_permanent": bool(row["monitor_permanent"]),
             "monitor_duration_minutes": row["monitor_duration_minutes"],
             "monitor_confirm_deletions": bool(row["monitor_confirm_deletions"]),
+            "snapshot_mode": row["snapshot_mode"],
+            "verify_copies": bool(row["verify_copies"]),
+            "versions_to_keep": row["versions_to_keep"],
+            "catch_up_missed": bool(row["catch_up_missed"]),
+            "retry_at": row["retry_at"],
+            "retry_count": row["retry_count"],
+            "last_status": row["last_status"],
+            "last_finished_at": row["last_finished_at"],
+            "last_success_at": row["last_success_at"],
+            "consecutive_failures": row["consecutive_failures"],
             "monitor_started_at": row["monitor_started_at"],
             "next_run_at": row["next_run_at"],
             "created_at": row["created_at"],
@@ -781,7 +973,8 @@ class Database:
         }
         if include_last_run:
             last_run = connection.execute(
-                "SELECT * FROM sync_runs WHERE group_id = ? ORDER BY started_at DESC LIMIT 1",
+                f"SELECT {RUN_LIST_COLUMNS} FROM sync_runs WHERE group_id = ? "
+                "ORDER BY started_at DESC LIMIT 1",
                 (row["id"],),
             ).fetchone()
             group["last_run"] = self._decode_run(last_run) if last_run else None
@@ -798,12 +991,187 @@ class Database:
             rows = connection.execute(
                 """
                 SELECT id FROM sync_groups
-                WHERE monitoring_enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?
-                ORDER BY next_run_at
+                WHERE monitoring_enabled = 1 AND (next_run_at <= ? OR retry_at <= ?)
+                ORDER BY COALESCE(retry_at, next_run_at)
                 """,
-                (now,),
+                (now, now),
             ).fetchall()
             return [int(row["id"]) for row in rows]
+
+    def claim_due_run(self, group_id: int, now: float) -> str | None:
+        """Claim whatever is due for a group: its schedule, a retry, or nothing."""
+
+        if self.claim_and_advance_monitor(group_id, now):
+            with self.connect() as connection:
+                connection.execute(
+                    """
+                    UPDATE sync_groups SET retry_at = NULL, retry_count = 0
+                    WHERE id = ? AND (retry_at IS NOT NULL OR retry_count > 0)
+                    """,
+                    (group_id,),
+                )
+            return "schedule"
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE sync_groups SET retry_at = NULL, retry_count = retry_count + 1
+                WHERE id = ? AND monitoring_enabled = 1 AND retry_at <= ?
+                """,
+                (group_id, now),
+            )
+            return "retry" if cursor.rowcount else None
+
+    def plan_next_attempt(
+        self, group_id: int, now: float, *, attempts: int, delay_minutes: int
+    ) -> float | None:
+        """Decide when a failed automatic run is tried again. Return None when it is not."""
+
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT monitoring_enabled, monitor_schedule_type, monitor_interval_seconds,
+                       next_run_at, retry_count, consecutive_failures
+                FROM sync_groups WHERE id = ?
+                """,
+                (group_id,),
+            ).fetchone()
+            if row is None or not row["monitoring_enabled"] or row["next_run_at"] is None:
+                return None
+            next_run_at = float(row["next_run_at"])
+            interval = int(row["monitor_interval_seconds"])
+            if row["monitor_schedule_type"] == "interval" and interval < MAX_FAILING_INTERVAL_SECONDS:
+                # The schedule itself is the retry. Slow it down while nothing works.
+                pause = min(
+                    MAX_FAILING_INTERVAL_SECONDS,
+                    interval * 2 ** min(int(row["consecutive_failures"]), 10),
+                )
+                next_run_at = max(next_run_at, now + pause)
+                connection.execute(
+                    "UPDATE sync_groups SET next_run_at = ? WHERE id = ?", (next_run_at, group_id)
+                )
+                return next_run_at
+            if row["retry_count"] >= attempts:
+                return None
+            retry_at = now + delay_minutes * 60 * 2 ** int(row["retry_count"])
+            if next_run_at <= retry_at:
+                return next_run_at
+            connection.execute(
+                "UPDATE sync_groups SET retry_at = ? WHERE id = ?", (retry_at, group_id)
+            )
+            return retry_at
+
+    def record_outcome(self, group_id: int, status: str, finished_at: float) -> None:
+        """Remember how the latest run of a group ended, including runs without changes."""
+
+        if status == "cancelled":
+            # Stopping a run says nothing about the backup, so an earlier failure stays visible.
+            return
+        completed = status in COMPLETED_STATUSES
+        failed = status in FAILED_STATUSES
+        with self.connect() as connection:
+            connection.execute(
+                """
+                UPDATE sync_groups SET
+                    last_status = ?,
+                    last_finished_at = ?,
+                    last_success_at = CASE WHEN ? THEN ? ELSE last_success_at END,
+                    consecutive_failures = CASE
+                        WHEN ? THEN 0 WHEN ? THEN consecutive_failures + 1
+                        ELSE consecutive_failures END,
+                    retry_at = CASE WHEN ? THEN NULL ELSE retry_at END,
+                    retry_count = CASE WHEN ? THEN 0 ELSE retry_count END
+                WHERE id = ?
+                """,
+                (
+                    status, finished_at, completed, finished_at, completed, failed,
+                    completed, completed, group_id,
+                ),
+            )
+
+    def recover_after_restart(
+        self, now: float, *, attempts: int, delay_seconds: float = 60
+    ) -> tuple[int, list[str]]:
+        """Close runs that were cut off and give failed automatic backups another chance."""
+
+        with self.connect() as connection:
+            interrupted = connection.execute(
+                "SELECT id, group_id FROM sync_runs WHERE status = 'running'"
+            ).fetchall()
+            connection.execute(
+                """
+                UPDATE sync_runs SET status = 'interrupted', finished_at = ?, message = ?
+                WHERE status = 'running'
+                """,
+                (now, "LocalSync or the computer stopped while this run was in progress."),
+            )
+            for group_id in {row["group_id"] for row in interrupted if row["group_id"]}:
+                connection.execute(
+                    """
+                    UPDATE sync_groups SET last_status = 'interrupted', last_finished_at = ?,
+                        consecutive_failures = consecutive_failures + 1
+                    WHERE id = ?
+                    """,
+                    (now, group_id),
+                )
+            rows = connection.execute(
+                """
+                SELECT id, name FROM sync_groups
+                WHERE monitoring_enabled = 1 AND retry_at IS NULL AND retry_count < ?
+                    AND next_run_at > ?
+                    AND last_status IN ('failed', 'partial', 'interrupted')
+                    AND 'monitor' = (
+                        SELECT trigger_type FROM sync_runs
+                        WHERE group_id = sync_groups.id ORDER BY started_at DESC LIMIT 1
+                    )
+                ORDER BY id
+                """,
+                (attempts, now + delay_seconds),
+            ).fetchall()
+            for position, row in enumerate(rows):
+                connection.execute(
+                    "UPDATE sync_groups SET retry_at = ? WHERE id = ?",
+                    (now + delay_seconds + position, row["id"]),
+                )
+        return len(interrupted), [row["name"] for row in rows]
+
+    def get_alert_state(self, group_id: int) -> dict[str, Any] | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT alert_level, alert_signature, alert_sent_at FROM sync_groups WHERE id = ?",
+                (group_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def set_alert_state(
+        self, group_id: int, level: str, signature: str, sent_at: float | None
+    ) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                """
+                UPDATE sync_groups SET alert_level = ?, alert_signature = ?, alert_sent_at = ?
+                WHERE id = ?
+                """,
+                (level, signature, sent_at, group_id),
+            )
+
+    def record_shadow_copy(self, shadow: ShadowCopy) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                "INSERT OR REPLACE INTO shadow_copies (id, volume, created_at) VALUES (?, ?, ?)",
+                (shadow.id, shadow.volume, shadow.created_at),
+            )
+
+    def forget_shadow_copy(self, shadow_id: str) -> None:
+        with self.connect() as connection:
+            connection.execute("DELETE FROM shadow_copies WHERE id = ?", (shadow_id,))
+
+    def open_shadow_copies(self, *, before: float | None = None) -> list[str]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT id FROM shadow_copies WHERE created_at < ? ORDER BY created_at",
+                (before if before is not None else float("inf"),),
+            ).fetchall()
+        return [row["id"] for row in rows]
 
     def claim_and_advance_monitor(self, group_id: int, now: float) -> bool:
         """Atomically claim a due monitor run and calculate its next run time."""
@@ -813,7 +1181,8 @@ class Database:
                 """
                 SELECT monitoring_enabled, monitor_schedule_type, monitor_weekdays_json,
                        monitor_time, monitor_interval_seconds, monitor_permanent,
-                       monitor_duration_minutes, monitor_started_at, next_run_at
+                       monitor_duration_minutes, monitor_started_at, next_run_at,
+                       catch_up_missed
                 FROM sync_groups WHERE id = ?
                 """,
                 (group_id,),
@@ -841,9 +1210,10 @@ class Database:
                     return False
 
             if row["monitor_schedule_type"] == "calendar":
-                # A stopped PC should not execute an old scheduled run immediately on startup.
-                # Five minutes of grace still permits normal scheduler delays.
-                if now - row["next_run_at"] > 300:
+                # A stopped PC should not execute an old scheduled run immediately on startup
+                # unless the group asks for it. Five minutes of grace still permits normal
+                # scheduler delays.
+                if now - row["next_run_at"] > 300 and not row["catch_up_missed"]:
                     next_run_at = next_calendar_run(
                         json.loads(row["monitor_weekdays_json"]), row["monitor_time"], now
                     )
@@ -873,16 +1243,32 @@ class Database:
             )
             return cursor.rowcount > 0
 
-    def start_run(self, group_id: int, group_name: str, trigger_type: str) -> int:
+    def start_run(
+        self, group_id: int, group_name: str, trigger_type: str, *, attempt: int = 1
+    ) -> int:
         with self.connect() as connection:
             cursor = connection.execute(
                 """
-                INSERT INTO sync_runs (group_id, group_name, trigger_type, status, started_at)
-                VALUES (?, ?, ?, 'running', ?)
+                INSERT INTO sync_runs
+                    (group_id, group_name, trigger_type, status, started_at, attempt)
+                VALUES (?, ?, ?, 'running', ?, ?)
                 """,
-                (group_id, group_name, trigger_type, time.time()),
+                (group_id, group_name, trigger_type, time.time(), attempt),
             )
             return int(cursor.lastrowid)
+
+    def previous_result(self, group_id: int, run_id: int) -> tuple[str, str | None] | None:
+        """Return status and message of the stored run before the given one."""
+
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT status, message FROM sync_runs WHERE group_id = ? AND id < ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (group_id, run_id),
+            ).fetchone()
+        return (row["status"], row["message"]) if row else None
 
     def delete_run(self, run_id: int) -> None:
         with self.connect() as connection:
@@ -898,6 +1284,7 @@ class Database:
         operations: list[dict[str, Any]] | None = None,
         conflicts: list[dict[str, Any]] | None = None,
         warnings: list[str] | None = None,
+        failures: list[dict[str, Any]] | None = None,
     ) -> None:
         maximum_details = self.get_settings()["max_logged_operations"]
         operation_items = operations or []
@@ -913,7 +1300,8 @@ class Database:
                 """
                 UPDATE sync_runs
                 SET status = ?, finished_at = ?, summary_json = ?, message = ?,
-                    operations_json = ?, conflicts_json = ?, warnings_json = ?, details_omitted = ?
+                    operations_json = ?, conflicts_json = ?, warnings_json = ?,
+                    failures_json = ?, details_omitted = ?
                 WHERE id = ?
                 """,
                 (
@@ -924,6 +1312,7 @@ class Database:
                     json.dumps(kept_operations),
                     json.dumps(kept_conflicts),
                     json.dumps(warnings or []),
+                    json.dumps(failures or []),
                     details_omitted,
                     run_id,
                 ),
@@ -954,8 +1343,8 @@ class Database:
                 "SELECT COUNT(*) FROM sync_runs WHERE group_id = ?", (group_id,)
             ).fetchone()[0]
             rows = connection.execute(
-                """
-                SELECT * FROM sync_runs WHERE group_id = ?
+                f"""
+                SELECT {RUN_LIST_COLUMNS} FROM sync_runs WHERE group_id = ?
                 ORDER BY started_at DESC LIMIT ? OFFSET ?
                 """,
                 (group_id, page_size, offset),
@@ -988,6 +1377,7 @@ class Database:
             "finished_at": row["finished_at"],
             "summary": json.loads(row["summary_json"]) if row["summary_json"] else None,
             "message": row["message"],
+            "attempt": row["attempt"],
         }
         if include_details:
             decoded.update(
@@ -995,6 +1385,7 @@ class Database:
                     "operations": json.loads(row["operations_json"] or "[]"),
                     "conflicts": json.loads(row["conflicts_json"] or "[]"),
                     "warnings": json.loads(row["warnings_json"] or "[]"),
+                    "failures": json.loads(row["failures_json"] or "[]"),
                     "details_omitted": row["details_omitted"],
                 }
             )

@@ -1,19 +1,19 @@
+# Runtime data: database, credentials key, logs, backups, and locks. Never publish these.
+data/
+
 .venv/
 .venv-linux/
 .tools/
 .env
 .env.*
+*.key
+
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .coverage
 htmlcov/
-data/*.db
-data/*.db-shm
-data/*.db-wal
-data/*.log
-data/*.log.*
-data/localsync-secret.key
-*.key
+
+.claude/
 .DS_Store
 Thumbs.db

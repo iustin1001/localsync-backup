@@ -1,33 +1,97 @@
-"""Safe, state-free directory synchronization primitives.
+"""Directory scanning and synchronization planning.
 
-The engine deliberately does not follow symbolic links. One-way synchronization
+The planner deliberately does not follow symbolic links. One-way synchronization
 treats the selected source as authoritative. Two-way synchronization preserves
 files unique to either side and resolves differing files using an explicit
 conflict policy.
+
+A plan never contains a change for something that could not be read. In
+particular, an unreadable source folder is reported as a problem and everything
+below it is left alone in the backup, because "could not look" must never be
+mistaken for "was deleted".
 """
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from functools import lru_cache
-import hashlib
 import os
 from pathlib import Path, PurePosixPath
-import shutil
+import stat as stat_module
 import time
-from typing import Callable, Literal
-from uuid import uuid4
+from typing import Callable, Iterable, Literal
 
+from . import file_ops
+from .errors import CancelToken, SafetyStop, SyncCancelled, SyncError
+from .windows_shell import is_elevated
+
+
+__all__ = [
+    "Action",
+    "CancelToken",
+    "ConflictPolicy",
+    "DirectorySnapshot",
+    "FileInfo",
+    "SafetyStop",
+    "SyncCancelled",
+    "SyncConflict",
+    "SyncError",
+    "SyncFailure",
+    "SyncOperation",
+    "SyncPlan",
+    "execute_plan",
+    "normalize_group_roots",
+    "normalize_roots",
+    "plan_multi_way",
+    "plan_one_to_many",
+    "plan_one_way",
+    "plan_two_way",
+    "snapshot",
+]
 
 Action = Literal["copy", "mkdir", "delete_file", "delete_dir"]
 TransportType = Literal["local", "sftp"]
 ConflictPolicy = Literal["newer", "a_wins", "b_wins"]
+Reader = Callable[[Path], str]
 MAX_EXACT_HASH_BYTES = 64 * 1024 * 1024
+# Items the operating system keeps at the top of every drive. They matter when a group
+# uses a whole drive: they cannot be read, and a mirror must never try to delete them.
+DRIVE_SYSTEM_NAMES = {
+    "$recycle.bin",
+    "system volume information",
+    "recovery",
+    "pagefile.sys",
+    "hiberfil.sys",
+    "swapfile.sys",
+    "dumpstack.log",
+    "dumpstack.log.tmp",
+    "lost+found",
+}
 
 
-class SyncError(Exception):
-    """An expected validation or synchronization error."""
+@dataclass(frozen=True)
+class SyncFailure:
+    """One item that could not be processed, explained for a person."""
+
+    relative_path: str
+    action: str
+    category: str
+    message: str
+    path: str | None = None
+    size: int = 0
+    locked_by: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "relative_path": self.relative_path,
+            "action": self.action,
+            "category": self.category,
+            "message": self.message,
+            "path": self.path,
+            "size": self.size,
+            "locked_by": list(self.locked_by),
+        }
 
 
 @dataclass(frozen=True)
@@ -36,12 +100,22 @@ class FileInfo:
     size: int
     mtime_ns: int
     ctime_ns: int
+    # Where the contents are read from when a snapshot stands in for the live file.
+    read_path: str | None = None
 
 
 @dataclass
 class DirectorySnapshot:
     files: dict[str, FileInfo] = field(default_factory=dict)
     directories: set[str] = field(default_factory=set)
+    problems: list[SyncFailure] = field(default_factory=list)
+    leftovers: list[str] = field(default_factory=list)
+    # Folders that hold something this scan skipped, so a mirror cannot empty them.
+    occupied: set[str] = field(default_factory=set)
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.files and not self.directories and not self.problems
 
 
 @dataclass(frozen=True)
@@ -55,9 +129,25 @@ class SyncOperation:
     transport: TransportType = "local"
     target_id: int | None = None
     remote_path: str | None = None
+    # The group path this operation changes. Used to keep destinations independent.
+    destination_root: str | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self)
+        return {
+            "action": self.action,
+            "relative_path": self.relative_path,
+            "source": self.source,
+            "destination": self.destination,
+            "size": self.size,
+            "reason": self.reason,
+            "transport": self.transport,
+            "target_id": self.target_id,
+            "remote_path": self.remote_path,
+        }
+
+    @property
+    def root_key(self) -> str:
+        return self.destination_root or f"sftp:{self.target_id}"
 
 
 @dataclass(frozen=True)
@@ -68,7 +158,12 @@ class SyncConflict:
     reason: str
 
     def to_dict(self) -> dict[str, str]:
-        return asdict(self)
+        return {
+            "relative_path": self.relative_path,
+            "path_a": self.path_a,
+            "path_b": self.path_b,
+            "reason": self.reason,
+        }
 
 
 @dataclass
@@ -76,11 +171,26 @@ class SyncPlan:
     operations: list[SyncOperation] = field(default_factory=list)
     conflicts: list[SyncConflict] = field(default_factory=list)
     remote_contexts: dict[int, dict[str, object]] = field(default_factory=dict, repr=False)
+    problems: list[SyncFailure] = field(default_factory=list)
+    # How many files each destination held before the run, to judge mass deletions.
+    destination_files: dict[str, int] = field(default_factory=dict)
+    source_is_empty: bool = False
+    leftovers: list[str] = field(default_factory=list)
 
     def extend(self, other: "SyncPlan") -> None:
         self.operations.extend(other.operations)
         self.conflicts.extend(other.conflicts)
         self.remote_contexts.update(other.remote_contexts)
+        # One-to-many plans share a source, so its problems would otherwise repeat.
+        known = {(problem.path, problem.relative_path) for problem in self.problems}
+        self.problems.extend(
+            problem
+            for problem in other.problems
+            if (problem.path, problem.relative_path) not in known
+        )
+        self.destination_files.update(other.destination_files)
+        self.source_is_empty = self.source_is_empty or other.source_is_empty
+        self.leftovers.extend(other.leftovers)
 
     @property
     def summary(self) -> dict[str, int]:
@@ -92,7 +202,11 @@ class SyncPlan:
             "directories_deleted": sum(op.action == "delete_dir" for op in self.operations),
             "bytes_to_copy": sum(op.size for op in self.operations if op.action == "copy"),
             "conflicts": len(self.conflicts),
+            "failures": len(self.problems),
         }
+
+
+# --------------------------------------------------------------------------- group paths
 
 
 def normalize_roots(directory_a: str | Path, directory_b: str | Path) -> tuple[Path, Path]:
@@ -102,10 +216,7 @@ def normalize_roots(directory_a: str | Path, directory_b: str | Path) -> tuple[P
     root_b = Path(directory_b).expanduser().resolve()
 
     for label, root in (("Directory A", root_a), ("Directory B", root_b)):
-        if not root.exists():
-            raise SyncError(f"{label} does not exist: {root}")
-        if not root.is_dir():
-            raise SyncError(f"{label} is not a directory: {root}")
+        _require_directory(label, root)
 
     if root_a == root_b:
         raise SyncError("Directory A and Directory B must be different.")
@@ -114,23 +225,40 @@ def normalize_roots(directory_a: str | Path, directory_b: str | Path) -> tuple[P
     return root_a, root_b
 
 
+def _require_directory(label: str, root: Path) -> None:
+    try:
+        is_directory = root.is_dir()
+        exists = is_directory or root.exists()
+    except OSError as exc:
+        raise SyncError(f"{label} cannot be accessed: {root} ({exc.strerror or exc})") from exc
+    if not exists:
+        raise SyncError(f"{label} does not exist: {root}")
+    if not is_directory:
+        raise SyncError(f"{label} is not a directory: {root}")
+
+
 def normalize_group_roots(
-    directories_a: list[str | Path], directories_b: list[str | Path]
+    directories_a: list[str | Path],
+    directories_b: list[str | Path],
+    *,
+    optional_side: Literal["A", "B"] | None = None,
 ) -> tuple[list[Path], list[Path]]:
-    """Validate all roots in a group and reject duplicates or nesting."""
+    """Validate all roots in a group and reject duplicates or nesting.
+
+    Paths on ``optional_side`` may be missing, so that one disconnected backup
+    drive does not prevent the other destinations of a group from being updated.
+    """
 
     roots_a = [Path(value).expanduser().resolve() for value in directories_a]
     roots_b = [Path(value).expanduser().resolve() for value in directories_b]
-    labelled = [(f"Directory A{index + 1}", root) for index, root in enumerate(roots_a)]
-    labelled += [(f"Directory B{index + 1}", root) for index, root in enumerate(roots_b)]
+    labelled = [("A", f"Directory A{index + 1}", root) for index, root in enumerate(roots_a)]
+    labelled += [("B", f"Directory B{index + 1}", root) for index, root in enumerate(roots_b)]
 
-    for label, root in labelled:
-        if not root.exists():
-            raise SyncError(f"{label} does not exist: {root}")
-        if not root.is_dir():
-            raise SyncError(f"{label} is not a directory: {root}")
+    for side, label, root in labelled:
+        if side != optional_side:
+            _require_directory(label, root)
 
-    all_roots = [root for _, root in labelled]
+    all_roots = [root for _, _, root in labelled]
     if len(set(all_roots)) != len(all_roots):
         raise SyncError("A directory can appear only once within a group.")
     for index, root in enumerate(all_roots):
@@ -146,6 +274,9 @@ def _is_relative_to(path: Path, parent: Path) -> bool:
         return True
     except ValueError:
         return False
+
+
+# --------------------------------------------------------------------------- scanning
 
 
 def _matches_exclusion(relative_path: str, patterns: list[str]) -> bool:
@@ -174,73 +305,138 @@ def _check_deadline(deadline: float | None) -> None:
         )
 
 
+def administrator_hint() -> str:
+    """Explain the usual reason for denied access when LocalSync lacks privileges."""
+
+    if os.name == "nt" and not is_elevated():
+        return (
+            " LocalSync is not running as administrator. Run "
+            r"install\windows\LocalSync_enable.bat to start it with the required rights."
+        )
+    return ""
+
+
+def _scan_problem(root: Path, relative: str, exc: OSError, kind: str) -> SyncFailure:
+    category = file_ops.classify_os_error(exc)
+    detail = exc.strerror or str(exc)
+    hint = administrator_hint() if category == "access_denied" else ""
+    return SyncFailure(
+        relative_path=relative,
+        action="scan",
+        category=category,
+        message=f"This {kind} could not be read and was left unchanged: {detail}.{hint}",
+        path=str(root / relative),
+    )
+
+
 def snapshot(
     root: Path,
     exclusions: list[str] | None = None,
     *,
     deadline: float | None = None,
+    reader: Reader | None = None,
+    cancel: CancelToken | None = None,
 ) -> DirectorySnapshot:
+    """List a folder tree. Unreadable items are reported instead of ending the scan."""
+
     exclusions = exclusions or []
     result = DirectorySnapshot()
+    is_drive = os.path.ismount(root)
+    base = reader(root) if reader else os.fspath(root)
+    pending: list[tuple[str, str]] = [("", base)]
 
-    def on_walk_error(error: OSError) -> None:
-        raise SyncError(f"Cannot read {error.filename}: {error.strerror}")
-
-    for current, directory_names, file_names in os.walk(root, followlinks=False, onerror=on_walk_error):
+    while pending:
         _check_deadline(deadline)
-        current_path = Path(current)
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        relative_parent, current = pending.pop()
+        try:
+            with os.scandir(file_ops.extended_path(current)) as iterator:
+                entries = list(iterator)
+        except OSError as exc:
+            if not relative_parent:
+                hint = (
+                    administrator_hint()
+                    if file_ops.classify_os_error(exc) == "access_denied"
+                    else ""
+                )
+                raise SyncError(f"Cannot read {root}: {exc.strerror or exc}.{hint}") from exc
+            if not isinstance(exc, FileNotFoundError):
+                result.problems.append(_scan_problem(root, relative_parent, exc, "folder"))
+            continue
 
-        kept_directories: list[str] = []
-        for name in directory_names:
-            absolute = current_path / name
-            relative = absolute.relative_to(root).as_posix()
-            if _is_link_like(absolute) or _matches_exclusion(relative, exclusions):
-                continue
-            kept_directories.append(name)
-            result.directories.add(relative)
-        directory_names[:] = kept_directories
-
-        for name in file_names:
+        for entry in entries:
             _check_deadline(deadline)
-            absolute = current_path / name
-            relative = absolute.relative_to(root).as_posix()
-            if _is_link_like(absolute) or _matches_exclusion(relative, exclusions):
+            relative = f"{relative_parent}/{entry.name}" if relative_parent else entry.name
+            if file_ops.is_internal_name(entry.name):
+                if entry.name != file_ops.VERSIONS_DIRECTORY:
+                    result.leftovers.append(str(root / relative))
                 continue
+            if is_drive and not relative_parent and entry.name.casefold() in DRIVE_SYSTEM_NAMES:
+                continue
+            if _matches_exclusion(relative, exclusions):
+                result.occupied.add(relative_parent)
+                continue
+            location = os.path.join(current, entry.name)
             try:
-                stat = absolute.stat()
+                # A full stat, because Windows directory listings report outdated sizes
+                # and times for files that a running program still has open.
+                details = os.lstat(file_ops.extended_path(location))
+                if file_ops.is_link_stat(details):
+                    result.occupied.add(relative_parent)
+                    continue
+                if stat_module.S_ISDIR(details.st_mode):
+                    result.directories.add(relative)
+                    pending.append((relative, location))
+                    continue
+                if not stat_module.S_ISREG(details.st_mode):
+                    result.occupied.add(relative_parent)
+                    continue
+            except FileNotFoundError:
+                continue
             except OSError as exc:
-                raise SyncError(f"Cannot inspect {absolute}: {exc}") from exc
+                result.problems.append(_scan_problem(root, relative, exc, "item"))
+                continue
+            path = root / relative
             result.files[relative] = FileInfo(
-                absolute,
-                stat.st_size,
-                stat.st_mtime_ns,
-                stat.st_ctime_ns,
+                path,
+                details.st_size,
+                details.st_mtime_ns,
+                details.st_ctime_ns,
+                location if reader else None,
             )
     return result
 
 
-@lru_cache(maxsize=8192)
+# --------------------------------------------------------------------------- comparing files
+
+
+@lru_cache(maxsize=131072)
 def _hash_file_cached(path_text: str, size: int, mtime_ns: int, ctime_ns: int) -> bytes:
     """Hash a file, caching only while all readily available stat values match."""
 
-    path = Path(path_text)
-    digest = hashlib.blake2b(digest_size=20)
-    try:
-        with path.open("rb") as file_handle:
-            for chunk in iter(lambda: file_handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-    except OSError as exc:
-        raise SyncError(f"Cannot read {path}: {exc}") from exc
-    return digest.digest()
+    return file_ops.hash_file(path_text)
 
 
 def _hash_file(file_info: FileInfo) -> bytes:
     return _hash_file_cached(
-        str(file_info.path),
+        file_info.read_path or str(file_info.path),
         file_info.size,
         file_info.mtime_ns,
         file_info.ctime_ns,
     )
+
+
+def _same_time(left_ns: int, right_ns: int) -> bool:
+    """Compare timestamps the way the less precise of the two filesystems stores them."""
+
+    difference = abs(left_ns - right_ns)
+    if difference < 1_000:
+        return True
+    # FAT and exFAT drives round to 10 ms or 2 s. Without a tolerance every large
+    # file on such a drive would be copied again on every run.
+    coarse = left_ns % 10_000_000 == 0 or right_ns % 10_000_000 == 0
+    return coarse and difference < 2_000_000_000
 
 
 def _same_content(left: FileInfo, right: FileInfo) -> bool:
@@ -250,42 +446,85 @@ def _same_content(left: FileInfo, right: FileInfo) -> bool:
     # preview appear stuck for minutes. For large files, size + nanosecond mtime
     # is the standard fast-sync comparison. Smaller files retain exact hashing.
     if left.size > MAX_EXACT_HASH_BYTES:
-        return left.mtime_ns == right.mtime_ns
+        return _same_time(left.mtime_ns, right.mtime_ns)
     # Timestamps are not proof of equality: copy tools often preserve them and
     # many filesystems have coarse timestamp resolution.
-    return _hash_file(left) == _hash_file(right)
-
-
-def _is_link_like(path: Path) -> bool:
-    """Return whether a path is a symlink or, on Windows, a junction."""
-
-    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+    try:
+        return _hash_file(left) == _hash_file(right)
+    except OSError:
+        # A locked file cannot be hashed. The copy step has more ways to read it.
+        return _same_time(left.mtime_ns, right.mtime_ns)
 
 
 def _ensure_no_linked_parent(path: Path) -> None:
     """Prevent a changed filesystem from redirecting an operation elsewhere."""
 
     for parent in path.parents:
-        if _is_link_like(parent):
+        if file_ops.is_link_like(parent):
             raise SyncError(f"Operation would pass through a symbolic link or junction: {parent}")
 
 
-def _ensure_compatible_types(
-    left: DirectorySnapshot,
-    right: DirectorySnapshot,
-    left_root: Path,
-    right_root: Path,
-) -> None:
-    mismatches = (set(left.files) & right.directories) | (left.directories & set(right.files))
-    if mismatches:
-        relative = sorted(mismatches)[0]
-        raise SyncError(
-            f"File/folder type conflict at '{relative}' between {left_root} and {right_root}. "
-            "Rename or remove one of the conflicting items first."
+# --------------------------------------------------------------------------- planning
+
+# Windows treats "Report.txt" and "report.txt" as one file. Comparing exact names
+# would copy the renamed file and then delete it again as a destination-only item.
+_key = os.path.normcase
+
+
+@dataclass
+class _Index:
+    files: dict[str, tuple[str, FileInfo]]
+    directories: dict[str, str]
+    unreadable: set[str]
+
+    @classmethod
+    def of(cls, tree: DirectorySnapshot) -> "_Index":
+        return cls(
+            files={_key(relative): (relative, info) for relative, info in tree.files.items()},
+            directories={_key(relative): relative for relative in tree.directories},
+            unreadable={_key(problem.relative_path) for problem in tree.problems},
         )
 
 
-def _copy_operation(source: FileInfo, destination: Path, relative: str, reason: str) -> SyncOperation:
+def _is_below(key: str, prefixes: set[str]) -> bool:
+    """Return whether a normalized path equals or lies below one of the prefixes."""
+
+    if not prefixes:
+        return False
+    separator = _key("/")
+    while key:
+        if key in prefixes:
+            return True
+        key = key.rpartition(separator)[0]
+    return False
+
+
+def _type_conflicts(
+    left: _Index, right: _Index, left_root: Path, right_root: Path
+) -> tuple[list[SyncConflict], set[str]]:
+    """Find names that are a file on one side and a folder on the other."""
+
+    keys = (left.files.keys() & right.directories.keys()) | (
+        left.directories.keys() & right.files.keys()
+    )
+    conflicts = []
+    for key in sorted(keys):
+        relative = left.files[key][0] if key in left.files else left.directories[key]
+        conflicts.append(
+            SyncConflict(
+                relative,
+                str(left_root / relative),
+                str(right_root / relative),
+                "One side has a file and the other a folder with this name. "
+                "Rename or remove one of them.",
+            )
+        )
+    return conflicts, set(keys)
+
+
+def _copy_operation(
+    source: FileInfo, destination: Path, relative: str, reason: str, root: Path
+) -> SyncOperation:
     return SyncOperation(
         action="copy",
         relative_path=relative,
@@ -293,6 +532,17 @@ def _copy_operation(source: FileInfo, destination: Path, relative: str, reason: 
         destination=str(destination),
         size=source.size,
         reason=reason,
+        destination_root=str(root),
+    )
+
+
+def _mkdir_operation(root: Path, relative: str, reason: str) -> SyncOperation:
+    return SyncOperation(
+        "mkdir",
+        relative,
+        destination=str(root / relative),
+        reason=reason,
+        destination_root=str(root),
     )
 
 
@@ -303,42 +553,84 @@ def plan_one_way(
     delete_extras: bool = False,
     exclusions: list[str] | None = None,
     deadline: float | None = None,
+    reader: Reader | None = None,
+    cancel: CancelToken | None = None,
     _source_snapshot: DirectorySnapshot | None = None,
 ) -> SyncPlan:
-    source = _source_snapshot or snapshot(source_root, exclusions, deadline=deadline)
-    destination = snapshot(destination_root, exclusions, deadline=deadline)
-    _ensure_compatible_types(source, destination, source_root, destination_root)
-    plan = SyncPlan()
+    source = _source_snapshot or snapshot(
+        source_root, exclusions, deadline=deadline, reader=reader, cancel=cancel
+    )
+    destination = snapshot(destination_root, exclusions, deadline=deadline, cancel=cancel)
+    source_index = _Index.of(source)
+    destination_index = _Index.of(destination)
+    conflicts, conflicting = _type_conflicts(
+        source_index, destination_index, source_root, destination_root
+    )
+    untouchable = source_index.unreadable | destination_index.unreadable | conflicting
+    root_text = str(destination_root)
+    plan = SyncPlan(
+        conflicts=conflicts,
+        problems=[*source.problems, *destination.problems],
+        destination_files={root_text: len(destination.files)},
+        source_is_empty=source.is_empty,
+        leftovers=list(destination.leftovers),
+    )
 
-    for relative in sorted(source.directories - destination.directories):
-        plan.operations.append(
-            SyncOperation("mkdir", relative, destination=str(destination_root / relative), reason="missing directory")
-        )
+    for key, relative in sorted(source_index.directories.items(), key=lambda item: item[1]):
+        if key not in destination_index.directories and not _is_below(key, untouchable):
+            plan.operations.append(_mkdir_operation(destination_root, relative, "missing directory"))
 
-    for relative, source_file in sorted(source.files.items()):
-        destination_file = destination.files.get(relative)
-        if destination_file is None:
+    for key, (relative, source_file) in sorted(
+        source_index.files.items(), key=lambda item: item[1][0]
+    ):
+        _check_deadline(deadline)
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        if _is_below(key, untouchable):
+            continue
+        existing = destination_index.files.get(key)
+        if existing is None:
             plan.operations.append(
-                _copy_operation(source_file, destination_root / relative, relative, "new file")
+                _copy_operation(
+                    source_file, destination_root / relative, relative, "new file", destination_root
+                )
             )
-        elif not _same_content(source_file, destination_file):
+        elif not _same_content(source_file, existing[1]):
             plan.operations.append(
-                _copy_operation(source_file, destination_file.path, relative, "content differs")
+                _copy_operation(
+                    source_file, existing[1].path, relative, "content differs", destination_root
+                )
             )
 
     if delete_extras:
-        for relative in sorted(set(destination.files) - set(source.files)):
+        for key in sorted(destination_index.files.keys() - source_index.files.keys()):
+            if _is_below(key, untouchable):
+                continue
+            relative, extra = destination_index.files[key]
             plan.operations.append(
                 SyncOperation(
                     "delete_file",
                     relative,
-                    destination=str(destination.files[relative].path),
-                    size=destination.files[relative].size,
+                    destination=str(extra.path),
+                    size=extra.size,
                     reason="not present in source",
+                    destination_root=root_text,
                 )
             )
+        # A folder with excluded or unreadable contents stays, and so do its parents.
+        kept = {
+            _key(str(parent))
+            for relative in [*destination.occupied, *(p.relative_path for p in destination.problems)]
+            for parent in (PurePosixPath(relative), *PurePosixPath(relative).parents)
+        }
         # Deepest first so every directory is empty before its parent is removed.
-        extra_directories = destination.directories - source.directories
+        extra_directories = [
+            relative
+            for key, relative in destination_index.directories.items()
+            if key not in source_index.directories
+            and key not in kept
+            and not _is_below(key, untouchable)
+        ]
         for relative in sorted(extra_directories, key=lambda value: (-value.count("/"), value)):
             plan.operations.append(
                 SyncOperation(
@@ -346,62 +638,7 @@ def plan_one_way(
                     relative,
                     destination=str(destination_root / relative),
                     reason="not present in source",
-                )
-            )
-    return plan
-
-
-def plan_two_way(
-    root_a: Path,
-    root_b: Path,
-    *,
-    conflict_policy: ConflictPolicy = "newer",
-    exclusions: list[str] | None = None,
-    deadline: float | None = None,
-) -> SyncPlan:
-    side_a = snapshot(root_a, exclusions, deadline=deadline)
-    side_b = snapshot(root_b, exclusions, deadline=deadline)
-    _ensure_compatible_types(side_a, side_b, root_a, root_b)
-    plan = SyncPlan()
-
-    for relative in sorted(side_a.directories - side_b.directories):
-        plan.operations.append(
-            SyncOperation("mkdir", relative, destination=str(root_b / relative), reason="only in A")
-        )
-    for relative in sorted(side_b.directories - side_a.directories):
-        plan.operations.append(
-            SyncOperation("mkdir", relative, destination=str(root_a / relative), reason="only in B")
-        )
-
-    all_files = sorted(set(side_a.files) | set(side_b.files))
-    for relative in all_files:
-        file_a = side_a.files.get(relative)
-        file_b = side_b.files.get(relative)
-        if file_a is None and file_b is not None:
-            plan.operations.append(_copy_operation(file_b, root_a / relative, relative, "only in B"))
-            continue
-        if file_b is None and file_a is not None:
-            plan.operations.append(_copy_operation(file_a, root_b / relative, relative, "only in A"))
-            continue
-        assert file_a is not None and file_b is not None
-        if _same_content(file_a, file_b):
-            continue
-
-        if conflict_policy == "a_wins":
-            plan.operations.append(_copy_operation(file_a, file_b.path, relative, "A wins"))
-        elif conflict_policy == "b_wins":
-            plan.operations.append(_copy_operation(file_b, file_a.path, relative, "B wins"))
-        elif file_a.mtime_ns > file_b.mtime_ns:
-            plan.operations.append(_copy_operation(file_a, file_b.path, relative, "A is newer"))
-        elif file_b.mtime_ns > file_a.mtime_ns:
-            plan.operations.append(_copy_operation(file_b, file_a.path, relative, "B is newer"))
-        else:
-            plan.conflicts.append(
-                SyncConflict(
-                    relative,
-                    str(file_a.path),
-                    str(file_b.path),
-                    "Different content has the same modification time",
+                    destination_root=root_text,
                 )
             )
     return plan
@@ -414,25 +651,79 @@ def plan_one_to_many(
     delete_extras: bool = False,
     exclusions: list[str] | None = None,
     deadline: float | None = None,
+    reader: Reader | None = None,
+    cancel: CancelToken | None = None,
+    source_snapshot: DirectorySnapshot | None = None,
 ) -> SyncPlan:
     """Build a single plan that copies one authoritative root to many roots."""
 
     combined = SyncPlan()
     # Scanning a large source once per destination made one-to-many previews
     # unnecessarily expensive. Reuse one immutable snapshot for every target.
-    source_snapshot = snapshot(source_root, exclusions, deadline=deadline)
-    for destination_root in destination_roots:
-        combined.extend(
-            plan_one_way(
+    source_tree = source_snapshot or snapshot(
+        source_root, exclusions, deadline=deadline, reader=reader, cancel=cancel
+    )
+    unreachable: list[SyncError] = []
+    for index, destination_root in enumerate(destination_roots, start=1):
+        try:
+            _require_directory(f"Destination {index}", destination_root)
+            plan = plan_one_way(
                 source_root,
                 destination_root,
                 delete_extras=delete_extras,
                 exclusions=exclusions,
                 deadline=deadline,
-                _source_snapshot=source_snapshot,
+                cancel=cancel,
+                _source_snapshot=source_tree,
             )
-        )
+        except SyncCancelled:
+            raise
+        except SyncError as exc:
+            _check_deadline(deadline)
+            unreachable.append(exc)
+            combined.problems.append(
+                SyncFailure(
+                    relative_path=str(destination_root),
+                    action="scan",
+                    category="unavailable",
+                    message=f"This destination could not be used. {exc}",
+                    path=str(destination_root),
+                )
+            )
+            continue
+        combined.extend(plan)
+    if unreachable and len(unreachable) == len(destination_roots):
+        raise unreachable[0]
     return combined
+
+
+def plan_two_way(
+    root_a: Path,
+    root_b: Path,
+    *,
+    conflict_policy: ConflictPolicy = "newer",
+    exclusions: list[str] | None = None,
+    deadline: float | None = None,
+) -> SyncPlan:
+    """Synchronize exactly two folders. Kept for the original two-path API."""
+
+    reasons = {
+        ("a_wins", "A"): "A wins",
+        ("b_wins", "B"): "B wins",
+        ("newer", "A"): "A is newer",
+        ("newer", "B"): "B is newer",
+    }
+    plan = plan_multi_way(
+        [root_a],
+        [root_b],
+        conflict_policy=conflict_policy,
+        exclusions=exclusions,
+        deadline=deadline,
+        _describe=lambda side, unique: (
+            f"only in {side}" if unique else reasons[(conflict_policy, side)]
+        ),
+    )
+    return plan
 
 
 def plan_multi_way(
@@ -442,6 +733,9 @@ def plan_multi_way(
     conflict_policy: ConflictPolicy = "newer",
     exclusions: list[str] | None = None,
     deadline: float | None = None,
+    reader: Reader | None = None,
+    cancel: CancelToken | None = None,
+    _describe: Callable[[str, bool], str] | None = None,
 ) -> SyncPlan:
     """Converge multiple roots, preserving unique files and choosing one winner.
 
@@ -451,40 +745,57 @@ def plan_multi_way(
     """
 
     labelled_roots = [("A", root) for root in roots_a] + [("B", root) for root in roots_b]
-    snapshots = {
-        root: snapshot(root, exclusions, deadline=deadline) for _, root in labelled_roots
+    trees = {
+        root: snapshot(root, exclusions, deadline=deadline, reader=reader, cancel=cancel)
+        for _, root in labelled_roots
     }
-    for index, (_, root) in enumerate(labelled_roots):
-        for _, other in labelled_roots[index + 1 :]:
-            _ensure_compatible_types(snapshots[root], snapshots[other], root, other)
-
+    indexes = {root: _Index.of(tree) for root, tree in trees.items()}
     plan = SyncPlan()
-    all_directories: set[str] = set()
-    all_files: set[str] = set()
-    for directory_snapshot in snapshots.values():
-        all_directories.update(directory_snapshot.directories)
-        all_files.update(directory_snapshot.files)
+    untouchable: set[str] = set()
+    for tree in trees.values():
+        plan.problems.extend(tree.problems)
+        plan.leftovers.extend(tree.leftovers)
+    for index in indexes.values():
+        # A folder that is unreadable in one place must not look like it is missing
+        # there: copying into it could overwrite newer files nobody can see.
+        untouchable |= index.unreadable
+    for position, (_, root) in enumerate(labelled_roots):
+        for _, other in labelled_roots[position + 1 :]:
+            conflicts, conflicting = _type_conflicts(indexes[root], indexes[other], root, other)
+            plan.conflicts.extend(
+                conflict for conflict in conflicts if _key(conflict.relative_path) not in untouchable
+            )
+            untouchable |= conflicting
 
-    for relative in sorted(all_directories):
+    all_directories: dict[str, str] = {}
+    all_files: dict[str, str] = {}
+    for index in indexes.values():
+        for key, relative in index.directories.items():
+            all_directories.setdefault(key, relative)
+        for key, (relative, _) in index.files.items():
+            all_files.setdefault(key, relative)
+
+    for key, relative in sorted(all_directories.items(), key=lambda item: item[1]):
         _check_deadline(deadline)
+        if _is_below(key, untouchable):
+            continue
         for _, root in labelled_roots:
-            if relative not in snapshots[root].directories:
+            if key not in indexes[root].directories:
                 plan.operations.append(
-                    SyncOperation(
-                        "mkdir",
-                        relative,
-                        destination=str(root / relative),
-                        reason="missing from this group path",
-                    )
+                    _mkdir_operation(root, relative, "missing from this group path")
                 )
 
-    for relative in sorted(all_files):
+    for key, relative in sorted(all_files.items(), key=lambda item: item[1]):
         _check_deadline(deadline)
-        candidates: list[tuple[str, Path, FileInfo]] = []
-        for side, root in labelled_roots:
-            file_info = snapshots[root].files.get(relative)
-            if file_info is not None:
-                candidates.append((side, root, file_info))
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        if _is_below(key, untouchable):
+            continue
+        candidates = [
+            (side, root, indexes[root].files[key][1])
+            for side, root in labelled_roots
+            if key in indexes[root].files
+        ]
 
         preferred = candidates
         if conflict_policy == "a_wins":
@@ -506,16 +817,38 @@ def plan_multi_way(
             )
             continue
 
-        reason = (
-            f"Directory {winner[0]} wins"
-            if conflict_policy in {"a_wins", "b_wins"}
-            else "newest copy in group"
-        )
+        if _describe is not None:
+            reason = _describe(winner[0], len(candidates) == 1)
+        elif conflict_policy in {"a_wins", "b_wins"}:
+            reason = f"Directory {winner[0]} wins"
+        else:
+            reason = "newest copy in group"
         for _, root in labelled_roots:
-            current = snapshots[root].files.get(relative)
-            if current is None or not _same_content(winner[2], current):
-                plan.operations.append(_copy_operation(winner[2], root / relative, relative, reason))
+            current = indexes[root].files.get(key)
+            if current is None:
+                plan.operations.append(
+                    _copy_operation(winner[2], root / relative, relative, reason, root)
+                )
+            elif not _same_content(winner[2], current[1]):
+                plan.operations.append(
+                    _copy_operation(winner[2], current[1].path, relative, reason, root)
+                )
     return plan
+
+
+# --------------------------------------------------------------------------- execution
+
+
+def describe_failures(failures: Iterable[SyncFailure], *, limit: int = 3) -> str:
+    """Summarize failed items in one or two sentences."""
+
+    items = list(failures)
+    if not items:
+        return ""
+    lines = [f"{item.relative_path}: {item.message}" for item in items[:limit]]
+    if len(items) > limit:
+        lines.append(f"{len(items) - limit} more item(s) failed.")
+    return " ".join(lines)
 
 
 def execute_plan(
@@ -526,89 +859,13 @@ def execute_plan(
 ) -> list[str]:
     """Execute a plan and return non-fatal warnings.
 
-    Copies are written to a temporary sibling and atomically moved into place,
-    avoiding a half-written destination file if copying fails.
+    Every operation is attempted. If any of them failed, one error describing all
+    failures is raised after the rest of the plan has been completed.
     """
 
-    warnings: list[str] = []
-    total = len(plan.operations)
-    remote_pool = None
-    try:
-        for index, operation in enumerate(plan.operations, start=1):
-            operation_completed = True
-            if operation_started:
-                operation_started(index, total, operation)
-            if operation.transport == "sftp":
-                if remote_pool is None:
-                    from .sftp_sync import SFTPExecutionPool
+    from .executor import PlanExecutor
 
-                    remote_pool = SFTPExecutionPool(plan.remote_contexts)
-                operation_completed, remote_warnings = remote_pool.execute(operation)
-                warnings.extend(remote_warnings)
-                if progress and operation_completed:
-                    progress(index, total, operation)
-                continue
-
-            destination = Path(operation.destination) if operation.destination else None
-            try:
-                if destination is not None:
-                    _ensure_no_linked_parent(destination)
-                if operation.action == "mkdir":
-                    assert destination is not None
-                    already_existed = destination.exists()
-                    destination.mkdir(parents=True, exist_ok=True)
-                    operation_completed = not already_existed
-                elif operation.action == "copy":
-                    assert operation.source is not None and destination is not None
-                    source = Path(operation.source)
-                    _ensure_no_linked_parent(source)
-                    if not source.is_file() or _is_link_like(source):
-                        warnings.append(
-                            f"Transient source was unavailable and will be retried: {source}"
-                        )
-                        operation_completed = False
-                    else:
-                        destination.parent.mkdir(parents=True, exist_ok=True)
-                        temporary = destination.with_name(
-                            f".{destination.name}.localsync-{uuid4().hex}.tmp"
-                        )
-                        try:
-                            shutil.copy2(source, temporary)
-                            os.replace(temporary, destination)
-                        finally:
-                            if temporary.exists():
-                                temporary.unlink()
-                elif operation.action == "delete_file":
-                    assert destination is not None
-                    if _is_link_like(destination):
-                        warnings.append(f"Skipped symbolic link: {destination}")
-                        operation_completed = False
-                    elif destination.exists():
-                        destination.unlink()
-                    else:
-                        operation_completed = False
-                elif operation.action == "delete_dir":
-                    assert destination is not None
-                    if _is_link_like(destination):
-                        warnings.append(f"Skipped symbolic link: {destination}")
-                        operation_completed = False
-                    elif destination.exists():
-                        try:
-                            destination.rmdir()
-                        except OSError:
-                            warnings.append(f"Directory was not empty and was kept: {destination}")
-                            operation_completed = False
-                    else:
-                        operation_completed = False
-            except SyncError:
-                raise
-            except OSError as exc:
-                raise SyncError(
-                    f"Failed to {operation.action} '{operation.relative_path}': {exc}"
-                ) from exc
-            if progress and operation_completed:
-                progress(index, total, operation)
-        return warnings
-    finally:
-        if remote_pool is not None:
-            remote_pool.close()
+    report = PlanExecutor(plan, progress=progress, operation_started=operation_started).run()
+    if report.failures:
+        raise SyncError(describe_failures(report.failures))
+    return report.warnings

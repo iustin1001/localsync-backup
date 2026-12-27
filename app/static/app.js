@@ -1,4 +1,8 @@
+// The page and the service are updated together, but only a restart loads the new service.
+const PAGE_VERSION = new URL(document.currentScript.src).searchParams.get("v");
+
 const elements = {
+  updateNotice: document.querySelector("#update-notice"),
   storageSummary: document.querySelector("#storage-summary"),
   storageDevices: document.querySelector("#storage-devices"),
   storageWarning: document.querySelector("#storage-warning"),
@@ -27,6 +31,17 @@ const elements = {
   conflictOption: document.querySelector("#conflict-option"),
   conflictPolicy: document.querySelector("#conflict-policy"),
   exclusions: document.querySelector("#exclusions"),
+  snapshotMode: document.querySelector("#snapshot-mode"),
+  versionsToKeep: document.querySelector("#versions-to-keep"),
+  verifyCopies: document.querySelector("#verify-copies"),
+  catchUpMissed: document.querySelector("#catch-up-missed"),
+  groupStatus: document.querySelector("#group-status"),
+  groupStatusDot: document.querySelector("#group-status-dot"),
+  groupStatusTitle: document.querySelector("#group-status-title"),
+  groupStatusDetail: document.querySelector("#group-status-detail"),
+  groupStatusLast: document.querySelector("#group-status-last"),
+  groupStatusNext: document.querySelector("#group-status-next"),
+  runNow: document.querySelector("#run-now"),
   monitoringEnabled: document.querySelector("#monitoring-enabled"),
   monitorSettings: document.querySelector("#monitor-settings"),
   monitorScheduleType: document.querySelector("#monitor-schedule-type"),
@@ -50,6 +65,8 @@ const elements = {
   liveProgressBar: document.querySelector("#live-progress-bar"),
   liveProgressCount: document.querySelector("#live-progress-count"),
   liveProgressOperation: document.querySelector("#live-progress-operation"),
+  liveProgressSpeed: document.querySelector("#live-progress-speed"),
+  stopRun: document.querySelector("#stop-run"),
   resultPanel: document.querySelector("#result-panel"),
   resultKicker: document.querySelector("#result-kicker"),
   resultTitle: document.querySelector("#result-title"),
@@ -179,6 +196,112 @@ function progressActionLabel(action) {
   }[action] || "Processing";
 }
 
+const HEALTH_LABELS = {
+  ok: "Protected",
+  running: "Running now",
+  retrying: "Did not finish, trying again soon",
+  failing: "Failed, needs attention",
+  incomplete: "Incomplete, needs attention",
+  warning: "Completed with warnings",
+  overdue: "Overdue",
+  new: "No run yet",
+};
+const STATUS_LABELS = {
+  running: "Running",
+  success: "Completed",
+  warning: "Completed with warnings",
+  partial: "Incomplete",
+  failed: "Failed",
+  cancelled: "Stopped",
+  interrupted: "Interrupted",
+};
+
+function relativeTime(timestamp) {
+  if (!timestamp) return "Never";
+  const seconds = Math.max(0, Date.now() / 1000 - timestamp);
+  if (seconds < 90) return "Just now";
+  if (seconds < 5400) return `${Math.round(seconds / 60)} min ago`;
+  if (seconds < 129600) return `${Math.round(seconds / 3600)} h ago`;
+  return `${Math.round(seconds / 86400)} days ago`;
+}
+
+function shortMoment(timestamp) {
+  if (!timestamp) return "Not scheduled";
+  const moment = new Date(timestamp * 1000);
+  const time = moment.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (moment.toDateString() === new Date().toDateString()) return `Today, ${time}`;
+  return `${moment.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" })}, ${time}`;
+}
+
+function formatDuration(seconds) {
+  if (seconds === null || seconds === undefined) return "";
+  const total = Math.max(0, Math.round(seconds));
+  if (total < 60) return `${total} s`;
+  const minutes = Math.floor(total / 60);
+  if (minutes < 60) return `${minutes} min ${total % 60} s`;
+  return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+}
+
+function healthDetail(group) {
+  if (group.health === "running") return "Progress is shown below.";
+  if (group.health === "retrying") return `Next attempt: ${shortMoment(group.retry_at)}. ${group.last_run?.message || ""}`;
+  if (["failing", "incomplete", "warning"].includes(group.health)) {
+    return group.last_run?.message || "Open the latest run below for details.";
+  }
+  if (group.health === "overdue") return "There has been no successful run for longer than the schedule allows.";
+  if (group.health === "new") return group.monitoring_enabled ? "The first scheduled run is still ahead." : "Preview the group or start the first run.";
+  return group.monitoring_enabled
+    ? "Automatic runs are active."
+    : "Automatic runs are off. Turn on monitoring below to keep this backup current.";
+}
+
+function renderGroupStatus() {
+  const group = state.groups.find(item => item.id === state.currentId);
+  elements.groupStatus.classList.toggle("hidden", state.isNew || !group);
+  if (state.isNew || !group) return;
+  elements.groupStatus.className = `group-status ${group.health}`;
+  elements.groupStatusDot.className = `health-dot ${group.health}`;
+  elements.groupStatusTitle.textContent = HEALTH_LABELS[group.health] || group.health;
+  elements.groupStatusDetail.textContent = healthDetail(group);
+  elements.groupStatusLast.textContent = relativeTime(group.last_success_at);
+  elements.groupStatusLast.title = group.last_success_at ? new Date(group.last_success_at * 1000).toLocaleString() : "";
+  elements.groupStatusNext.textContent = shortMoment(group.monitoring_enabled ? group.retry_at || group.next_run_at : null);
+  elements.runNow.disabled = state.dirty || group.health === "running";
+  elements.runNow.title = state.dirty ? "Save the group first." : "Run with the saved settings, without a preview";
+}
+
+async function runNow() {
+  if (!state.currentId || state.dirty) return;
+  elements.runNow.disabled = true;
+  try {
+    await api(`/api/groups/${state.currentId}/run`, { method: "POST" });
+    showToast("The run was started.");
+    setTimeout(refreshGroups, 700);
+  } catch (error) {
+    showToast(error.message, true);
+    renderGroupStatus();
+  }
+}
+
+async function stopRun() {
+  if (!state.currentId) return;
+  if (!window.confirm("Stop this run? Finished files stay, the file being copied keeps its previous version.")) return;
+  elements.stopRun.disabled = true;
+  try {
+    await api(`/api/groups/${state.currentId}/cancel`, { method: "POST" });
+  } catch (error) {
+    showToast(error.message, true);
+  }
+}
+
+function describeSpeed(progress) {
+  if (!progress.bytes_total) return "";
+  const parts = [`${formatBytes(progress.bytes_done)} of ${formatBytes(progress.bytes_total)}`];
+  if (progress.bytes_per_second) parts.push(`${formatBytes(progress.bytes_per_second)}/s`);
+  if (progress.seconds_left) parts.push(`about ${formatDuration(progress.seconds_left)} left`);
+  return parts.join(" · ");
+}
+
 function renderLiveProgress(progress) {
   if (progress.version === state.progressVersion) return;
   state.progressVersion = progress.version;
@@ -200,6 +323,9 @@ function renderLiveProgress(progress) {
 
   clearTimeout(state.progressHideTimer);
   elements.liveProgress.classList.remove("hidden", "failed");
+  elements.stopRun.classList.toggle("hidden", !progress.active);
+  elements.stopRun.disabled = Boolean(progress.stopping);
+  elements.liveProgressSpeed.textContent = progress.active ? describeSpeed(progress) : "";
   const automatic = progress.trigger_type === "monitor";
 
   if (progress.active) {
@@ -207,14 +333,17 @@ function renderLiveProgress(progress) {
     elements.liveProgressTitle.textContent = scanning
       ? `${automatic ? "Automatic" : "Manual"} sync is scanning`
       : `${automatic ? "Automatic" : "Manual"} sync in progress`;
-    elements.liveProgressStatus.textContent = scanning ? "Scanning" : `${progress.percent}%`;
+    const waiting = progress.message?.startsWith("Waiting for");
+    elements.liveProgressStatus.textContent = scanning ? "Scanning" : waiting ? "Waiting" : `${progress.percent}%`;
     elements.liveProgressBar.classList.toggle("indeterminate", scanning);
     elements.liveProgressBar.style.width = scanning ? "35%" : `${progress.percent}%`;
     elements.liveProgressCount.textContent = scanning
       ? "Preparing and comparing the file list..."
       : `${progress.current} of ${progress.total} planned operations`;
-    if (progress.current_operation) {
-      const operation = progress.current_operation;
+    const operation = progress.current_operation;
+    if (progress.stopping) {
+      elements.liveProgressOperation.textContent = "Stopping safely...";
+    } else if (operation && (!progress.message || progress.message === operation.reason)) {
       elements.liveProgressOperation.textContent = `${progressActionLabel(operation.action)}: ${operation.relative_path}`;
       elements.liveProgressOperation.title = operation.destination || operation.source || "";
     } else {
@@ -225,11 +354,17 @@ function renderLiveProgress(progress) {
   }
 
   elements.liveProgressBar.classList.remove("indeterminate");
-  elements.liveProgressBar.style.width = progress.status === "failed" ? `${progress.percent}%` : "100%";
-  if (progress.status === "failed") {
-    elements.liveProgress.classList.add("failed");
-    elements.liveProgressTitle.textContent = "Synchronization failed";
-    elements.liveProgressStatus.textContent = "Failed";
+  const unsuccessful = ["failed", "partial", "cancelled", "interrupted"].includes(progress.status);
+  elements.liveProgressBar.style.width = unsuccessful ? `${progress.percent}%` : "100%";
+  if (unsuccessful) {
+    elements.liveProgress.classList.toggle("failed", progress.status !== "cancelled");
+    elements.liveProgressTitle.textContent = {
+      failed: "Synchronization failed",
+      partial: "Some files could not be copied",
+      cancelled: "The run was stopped",
+      interrupted: "The run was interrupted",
+    }[progress.status];
+    elements.liveProgressStatus.textContent = STATUS_LABELS[progress.status];
     elements.liveProgressCount.textContent = progress.message || "The run could not be completed.";
   } else if (progress.status === "no_change") {
     elements.liveProgressTitle.textContent = "Folders are already synchronized";
@@ -247,7 +382,7 @@ function renderLiveProgress(progress) {
   refreshGroups();
   state.progressHideTimer = setTimeout(
     () => elements.liveProgress.classList.add("hidden"),
-    progress.status === "failed" ? 10000 : 4000,
+    unsuccessful ? 15000 : 4000,
   );
 }
 
@@ -279,8 +414,10 @@ function showWelcome() {
 
 function groupSubtitle(group) {
   const arrow = { a_to_b: "A → B", b_to_a: "B → A", two_way: "A ↔ B" }[group.mode];
-  const paths = group.paths_a.length + group.paths_b.length;
-  return `${arrow} · ${paths} path${paths === 1 ? "" : "s"}`;
+  const status = ["ok", "warning"].includes(group.health)
+    ? relativeTime(group.last_success_at)
+    : (HEALTH_LABELS[group.health] || "").split(",")[0];
+  return `${arrow} · ${status}`;
 }
 
 function renderGroupList() {
@@ -300,8 +437,8 @@ function renderGroupList() {
     subtitle.textContent = groupSubtitle(group);
     text.append(name, subtitle);
     const monitor = document.createElement("i");
-    monitor.className = `monitor-dot${group.monitoring_enabled ? " on" : ""}`;
-    monitor.title = group.monitoring_enabled ? "Monitoring enabled" : "Monitoring disabled";
+    monitor.className = `health-dot ${group.health}${group.monitoring_enabled ? "" : " manual"}`;
+    monitor.title = `${HEALTH_LABELS[group.health]} · ${group.monitoring_enabled ? "Monitoring enabled" : "Monitoring disabled"}`;
     button.append(avatar, text, monitor);
     button.addEventListener("click", () => selectGroup(group.id));
     elements.groupList.append(button);
@@ -580,6 +717,7 @@ function markDirty() {
   elements.deletionConfirmation.classList.add("hidden");
   elements.confirmDeletions.checked = false;
   updateSavedIndicator();
+  renderGroupStatus();
 }
 
 function blankGroup() {
@@ -599,6 +737,10 @@ function blankGroup() {
     monitor_permanent: true,
     monitor_duration_minutes: 60,
     monitor_confirm_deletions: false,
+    catch_up_missed: false,
+    snapshot_mode: "auto",
+    verify_copies: false,
+    versions_to_keep: 0,
   };
 }
 
@@ -619,6 +761,10 @@ function populateForm(group, isNew = false) {
   elements.deleteExtras.checked = group.delete_extras;
   elements.conflictPolicy.value = group.conflict_policy;
   elements.exclusions.value = group.exclusions.join("\n");
+  elements.snapshotMode.value = group.snapshot_mode;
+  elements.versionsToKeep.value = group.versions_to_keep;
+  elements.verifyCopies.checked = group.verify_copies;
+  elements.catchUpMissed.checked = group.catch_up_missed;
   elements.monitoringEnabled.checked = group.monitoring_enabled;
   elements.monitorScheduleType.value = group.monitor_schedule_type || "interval";
   elements.monitorTime.value = group.monitor_time || "02:00";
@@ -638,6 +784,7 @@ function populateForm(group, isNew = false) {
   updateModeUI();
   updateMonitorUI();
   updateSavedIndicator(group);
+  renderGroupStatus();
   renderGroupList();
   if (!isNew) loadHistory(1);
   if (isNew) disconnectGroupProgress();
@@ -680,6 +827,10 @@ function collectPayload() {
     monitor_permanent: elements.monitorPermanent.checked,
     monitor_duration_minutes: Number(elements.monitorDuration.value),
     monitor_confirm_deletions: elements.monitorConfirmDeletions.checked,
+    catch_up_missed: elements.catchUpMissed.checked,
+    snapshot_mode: elements.snapshotMode.value,
+    verify_copies: elements.verifyCopies.checked,
+    versions_to_keep: Number(elements.versionsToKeep.value),
   };
 }
 
@@ -688,6 +839,7 @@ async function refreshGroups() {
   renderGroupList();
   if (state.currentId && !state.groups.some(group => group.id === state.currentId)) showWelcome();
   if (!state.dirty && state.currentId) updateSavedIndicator();
+  renderGroupStatus();
 }
 
 async function saveGroup(event) {
@@ -753,17 +905,25 @@ function formatCount(value) {
 
 function storageDeviceTone(device) {
   if (!device.available) return "unavailable";
-  if (["warning", "critical"].includes(device.alert_level)) return device.alert_level;
+  if (["healthy", "warning", "critical"].includes(device.alert_level)) return device.alert_level;
   const hardwareTone = storageHardwareTone(device);
   if (hardwareTone !== "healthy") return hardwareTone;
   if (device.percent_used >= 90) return "warning";
   return "healthy";
 }
 
+function storageErrorCount(item) {
+  if (item.disk_errors_total !== null && item.disk_errors_total !== undefined) {
+    return item.disk_errors_total;
+  }
+  if (item.read_errors_total === null && item.write_errors_total === null) return null;
+  return (item.read_errors_total || 0) + (item.write_errors_total || 0);
+}
+
 function storageHardwareTone(item) {
-  if (["warning", "critical"].includes(item.alert_level)) return item.alert_level;
+  if (["healthy", "warning", "critical"].includes(item.alert_level)) return item.alert_level;
   const health = String(item.health_status || "unknown").toLowerCase();
-  const errors = (item.read_errors_total || 0) + (item.write_errors_total || 0);
+  const errors = storageErrorCount(item) || 0;
   if (["unhealthy", "critical", "failed", "warning"].includes(health) || errors > 0 || (item.temperature_c !== null && item.temperature_c >= 65)) return "critical";
   if ((health !== "healthy" && health !== "unknown") || (item.temperature_c !== null && item.temperature_c >= 55) || (item.wear_percent !== null && item.wear_percent >= 80)) return "warning";
   return "healthy";
@@ -839,9 +999,8 @@ function createPhysicalDiskCard(member, index) {
 
   const metrics = document.createElement("div");
   metrics.className = "storage-member-metrics";
-  const errors = member.read_errors_total === null && member.write_errors_total === null
-    ? "Not reported"
-    : String((member.read_errors_total || 0) + (member.write_errors_total || 0));
+  const memberErrorCount = storageErrorCount(member);
+  const errors = memberErrorCount === null ? "Not reported" : String(memberErrorCount);
   metrics.append(
     createStorageMetric(member.temperature_c === null ? "Not reported" : `${member.temperature_c} °C`, "Temperature", hasStorageAlert(member, "temperature")),
     createStorageMetric(formatPowerOnHours(member.power_on_hours), "Power-on time"),
@@ -911,9 +1070,8 @@ function createStorageDeviceCard(device) {
   metrics.className = "storage-metrics";
   const temperature = device.temperature_c === null ? "Not reported" : `${device.temperature_c} °C`;
   const wear = device.wear_percent === null ? "Not reported" : `${device.wear_percent}% used`;
-  const errorCount = device.read_errors_total === null && device.write_errors_total === null
-    ? "Not reported"
-    : String((device.read_errors_total || 0) + (device.write_errors_total || 0));
+  const reportedErrorCount = storageErrorCount(device);
+  const errorCount = reportedErrorCount === null ? "Not reported" : String(reportedErrorCount);
   metrics.append(
     createStorageMetric(temperature, device.is_redundant ? "Hottest disk" : "Temperature", hasStorageAlert(device, "temperature")),
     createStorageMetric(wear, device.is_redundant ? "Highest wear" : "SSD wear", hasStorageAlert(device, "wear")),
@@ -1044,7 +1202,7 @@ function addOperationRow(action, relativePath, reason, size) {
   const row = document.createElement("tr");
   const actionCell = document.createElement("td");
   const badge = document.createElement("span");
-  const labels = { copy: "Copy", mkdir: "Create folder", delete_file: "Delete file", delete_dir: "Delete folder", conflict: "Conflict" };
+  const labels = { copy: "Copy", mkdir: "Create folder", delete_file: "Delete file", delete_dir: "Delete folder", conflict: "Conflict", failure: "Not done" };
   badge.className = `action-badge ${action}`;
   badge.textContent = labels[action] || action;
   actionCell.append(badge);
@@ -1065,27 +1223,36 @@ function showResultMessage(text, isError = false) {
 }
 
 function renderResult(data, completed) {
+  const failures = data.failures || [];
+  const incomplete = completed && ["partial", "failed"].includes(data.status);
   elements.resultPanel.classList.remove("hidden");
-  elements.resultKicker.textContent = completed ? "COMPLETE" : "PREVIEW";
-  elements.resultTitle.textContent = completed ? "Synchronization finished" : "Changes ready to review";
-  elements.resultStatus.textContent = completed ? "Completed" : "Ready";
+  elements.resultKicker.textContent = !completed ? "PREVIEW" : incomplete ? "NEEDS ATTENTION" : "COMPLETE";
+  elements.resultTitle.textContent = !completed
+    ? "Changes ready to review"
+    : incomplete ? "Some files could not be copied" : "Synchronization finished";
+  elements.resultStatus.textContent = completed ? STATUS_LABELS[data.status] || "Completed" : "Ready";
   elements.summary.replaceChildren(
     summaryCard(data.summary.copies, "Files copied"),
     summaryCard(data.summary.directories_created, "Folders created"),
     summaryCard(data.summary.files_deleted + data.summary.directories_deleted, "Items deleted"),
     summaryCard(data.summary.conflicts, "Conflicts"),
-    summaryCard(formatBytes(data.summary.bytes_to_copy), "Data to copy"),
+    summaryCard(formatBytes(data.summary.bytes_to_copy), completed ? "Data copied" : "Data to copy"),
   );
   elements.operations.replaceChildren();
+  failures.forEach(failure => addOperationRow("failure", failure.relative_path, failure.message, 0));
   data.operations.forEach(operation => addOperationRow(operation.action, operation.relative_path, operation.reason, operation.size));
   data.conflicts.forEach(conflict => addOperationRow("conflict", conflict.relative_path, conflict.reason, 0));
-  elements.empty.classList.toggle("hidden", data.operations.length + data.conflicts.length !== 0);
+  elements.empty.classList.toggle("hidden", data.operations.length + data.conflicts.length + failures.length !== 0);
 
   const messages = [];
+  if (failures.length) messages.push(completed
+    ? `${failures.length} item(s) could not be processed. Their previous copies were kept.`
+    : `${failures.length} item(s) cannot be read and will be skipped.`);
+  if (data.summary.deletions_postponed) messages.push(`${data.summary.deletions_postponed} old item(s) were kept until every file has been copied.`);
   if (data.summary.conflicts) messages.push(`${data.summary.conflicts} unresolved conflict(s) were skipped.`);
   if (data.items_omitted) messages.push(`${data.items_omitted} additional item(s) are not displayed.`);
   if (data.warnings?.length) messages.push(...data.warnings);
-  showResultMessage(messages.join(" "));
+  showResultMessage(messages.join(" "), incomplete);
 
   state.previewCurrent = !completed;
   state.previewHasDeletions = !completed && data.summary.files_deleted + data.summary.directories_deleted > 0;
@@ -1160,9 +1327,14 @@ async function synchronize() {
 }
 
 function runDescription(run) {
-  const source = run.trigger_type === "monitor" ? "Automatic monitor" : "Manual sync";
-  if (!run.summary) return source;
-  return `${source} · ${run.summary.copies} copied · ${run.summary.files_deleted + run.summary.directories_deleted} deleted`;
+  const source = run.trigger_type === "monitor" ? "Automatic run" : "Manual run";
+  const attempt = run.attempt > 1 ? ` (attempt ${run.attempt})` : "";
+  if (!run.summary) return source + attempt;
+  const parts = [source + attempt, `${run.summary.copies} copied`];
+  const removed = run.summary.files_deleted + run.summary.directories_deleted;
+  if (removed) parts.push(`${removed} deleted`);
+  if (run.summary.failures) parts.push(`${run.summary.failures} not done`);
+  return parts.join(" · ");
 }
 
 async function openRunDetails(runId) {
@@ -1170,7 +1342,15 @@ async function openRunDetails(runId) {
   try {
     const run = await api(`/api/groups/${state.currentId}/runs/${runId}`);
     elements.runDetailTitle.textContent = runDescription(run);
-    elements.runDetailMeta.textContent = `${new Date(run.started_at * 1000).toLocaleString()} · ${run.status}`;
+    const duration = run.finished_at ? formatDuration(run.finished_at - run.started_at) : "";
+    elements.runDetailMeta.textContent = [
+      new Date(run.started_at * 1000).toLocaleString(),
+      STATUS_LABELS[run.status] || run.status,
+      duration,
+      run.summary?.snapshot ? "read from a snapshot" : "",
+      run.summary?.verified ? `${run.summary.verified} copies verified` : "",
+      run.summary?.versions_saved ? `${run.summary.versions_saved} previous versions kept` : "",
+    ].filter(Boolean).join(" · ");
     const summary = run.summary || {
       copies: 0,
       directories_created: 0,
@@ -1187,6 +1367,19 @@ async function openRunDetails(runId) {
       summaryCard(formatBytes(summary.bytes_to_copy || 0), "Data copied"),
     );
     elements.runDetailOperations.replaceChildren();
+    (run.failures || []).forEach(failure => {
+      const row = document.createElement("tr");
+      const badge = document.createElement("span");
+      badge.className = "action-badge failure";
+      badge.textContent = "Not done";
+      const cells = [badge, failure.relative_path, failure.path || "—", failure.message, failure.size ? formatBytes(failure.size) : "—"];
+      cells.forEach(content => {
+        const cell = document.createElement("td");
+        cell.append(content);
+        row.append(cell);
+      });
+      elements.runDetailOperations.append(row);
+    });
     (run.operations || []).forEach(operation => {
       const row = document.createElement("tr");
       const actionCell = document.createElement("td");
@@ -1225,9 +1418,10 @@ async function openRunDetails(runId) {
       elements.runDetailOperations.append(row);
     });
     elements.runDetailEmpty.classList.toggle(
-      "hidden", (run.operations?.length || 0) + (run.conflicts?.length || 0) !== 0
+      "hidden", (run.operations?.length || 0) + (run.conflicts?.length || 0) + (run.failures?.length || 0) !== 0
     );
-    const detailMessages = [run.message, ...(run.warnings || [])].filter(Boolean);
+    // The message already contains the warnings of runs recorded by version 4 and later.
+    const detailMessages = [run.message, ...(run.warnings || []).filter(text => !run.message?.includes(text))].filter(Boolean);
     if (run.details_omitted) detailMessages.push(`${run.details_omitted} additional details were omitted by the configured logging limit.`);
     elements.runDetailMessage.textContent = detailMessages.join(" ");
     elements.runDetailMessage.classList.toggle("hidden", detailMessages.length === 0);
@@ -1262,7 +1456,7 @@ async function loadHistory(page = state.historyPage) {
       const title = document.createElement("strong");
       title.textContent = run.status === "running" ? "Synchronization in progress" : runDescription(run);
       const message = document.createElement("small");
-      message.textContent = run.message || run.status.charAt(0).toUpperCase() + run.status.slice(1);
+      message.textContent = run.message || STATUS_LABELS[run.status] || run.status;
       details.append(title, message);
       const time = document.createElement("time");
       time.className = "run-time";
@@ -1287,6 +1481,7 @@ async function initialize() {
       api("/api/groups"),
       api("/api/remote-endpoints"),
     ]);
+    elements.updateNotice.classList.toggle("hidden", config.version === PAGE_VERSION);
     state.historyPageSize = config.default_history_page_size;
     state.defaultMonitorInterval = config.default_monitor_interval_seconds;
     state.previewTimeoutSeconds = config.preview_timeout_seconds;
@@ -1294,7 +1489,8 @@ async function initialize() {
     elements.historyPageSize.value = String(state.historyPageSize);
     state.groups = groups;
     renderGroupList();
-    await loadStorageDashboard();
+    // Reading disk telemetry can take several seconds and must not hide the groups.
+    loadStorageDashboard();
     if (state.groups.length) await selectGroup(state.groups[0].id);
     else showWelcome();
   } catch (error) {
@@ -1342,6 +1538,8 @@ elements.confirmDeletions.addEventListener("change", () => {
   elements.sync.disabled = !(state.previewCurrent && elements.confirmDeletions.checked);
 });
 elements.preview.addEventListener("click", previewChanges);
+elements.runNow.addEventListener("click", runNow);
+elements.stopRun.addEventListener("click", stopRun);
 elements.sync.addEventListener("click", synchronize);
 elements.refreshHistory.addEventListener("click", () => loadHistory(state.historyPage));
 elements.historyPageSize.addEventListener("change", () => {
