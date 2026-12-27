@@ -233,6 +233,22 @@ class Database:
                 "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)",
                 defaults.items(),
             )
+            # Preserve an installation's existing temperature policy when the
+            # per-media-type settings are introduced.  Fresh databases inherit
+            # the defaults above; upgraded databases inherit any values the
+            # administrator already chose for the former global setting.
+            connection.executemany(
+                """
+                INSERT OR IGNORE INTO app_settings (key, value)
+                SELECT ?, value FROM app_settings WHERE key = ?
+                """,
+                [
+                    ("storage_temperature_ssd_warning_c", "storage_temperature_warning_c"),
+                    ("storage_temperature_ssd_critical_c", "storage_temperature_critical_c"),
+                    ("storage_temperature_hdd_warning_c", "storage_temperature_warning_c"),
+                    ("storage_temperature_hdd_critical_c", "storage_temperature_critical_c"),
+                ],
+            )
             connection.execute(
                 """
                 INSERT OR IGNORE INTO telegram_settings

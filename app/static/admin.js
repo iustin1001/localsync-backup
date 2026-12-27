@@ -6,6 +6,10 @@ const elements = {
   previewTimeout: document.querySelector("#preview-timeout"),
   sessionDuration: document.querySelector("#session-duration"),
   defaultMonitorInterval: document.querySelector("#default-monitor-interval"),
+  temperatureSsdWarning: document.querySelector("#temperature-ssd-warning"),
+  temperatureSsdCritical: document.querySelector("#temperature-ssd-critical"),
+  temperatureHddWarning: document.querySelector("#temperature-hdd-warning"),
+  temperatureHddCritical: document.querySelector("#temperature-hdd-critical"),
   temperatureWarning: document.querySelector("#temperature-warning"),
   temperatureCritical: document.querySelector("#temperature-critical"),
   wearWarning: document.querySelector("#wear-warning"),
@@ -110,6 +114,10 @@ async function initialize(status) {
     elements.previewTimeout.value = settings.preview_timeout_seconds;
     elements.sessionDuration.value = settings.session_duration_hours;
     elements.defaultMonitorInterval.value = settings.default_monitor_interval_seconds;
+    elements.temperatureSsdWarning.value = settings.storage_temperature_ssd_warning_c;
+    elements.temperatureSsdCritical.value = settings.storage_temperature_ssd_critical_c;
+    elements.temperatureHddWarning.value = settings.storage_temperature_hdd_warning_c;
+    elements.temperatureHddCritical.value = settings.storage_temperature_hdd_critical_c;
     elements.temperatureWarning.value = settings.storage_temperature_warning_c;
     elements.temperatureCritical.value = settings.storage_temperature_critical_c;
     elements.wearWarning.value = settings.storage_wear_warning_percent;
@@ -141,6 +149,10 @@ elements.settingsForm.addEventListener("submit", async event => {
         default_monitor_interval_seconds: Number(elements.defaultMonitorInterval.value),
         max_logged_operations: Number(elements.maxLogOperations.value),
         preview_timeout_seconds: Number(elements.previewTimeout.value),
+        storage_temperature_ssd_warning_c: Number(elements.temperatureSsdWarning.value),
+        storage_temperature_ssd_critical_c: Number(elements.temperatureSsdCritical.value),
+        storage_temperature_hdd_warning_c: Number(elements.temperatureHddWarning.value),
+        storage_temperature_hdd_critical_c: Number(elements.temperatureHddCritical.value),
         storage_temperature_warning_c: Number(elements.temperatureWarning.value),
         storage_temperature_critical_c: Number(elements.temperatureCritical.value),
         storage_wear_warning_percent: Number(elements.wearWarning.value),

@@ -221,6 +221,11 @@ def test_storage_threshold_validation_and_telegram_configuration(
     invalid["storage_temperature_critical_c"] = 65
     assert authenticated_client.put("/api/admin/settings", json=invalid).status_code == 422
 
+    invalid_ssd = dict(settings)
+    invalid_ssd["storage_temperature_ssd_warning_c"] = 70
+    invalid_ssd["storage_temperature_ssd_critical_c"] = 65
+    assert authenticated_client.put("/api/admin/settings", json=invalid_ssd).status_code == 422
+
     assert authenticated_client.get("/api/admin/telegram").json()["bot_token_configured"] is False
     incomplete = authenticated_client.put(
         "/api/admin/telegram",

@@ -224,6 +224,10 @@ class AdminSettingsPayload(BaseModel):
     preview_timeout_seconds: int = Field(ge=10, le=3600)
     storage_temperature_warning_c: int = Field(default=55, ge=20, le=100)
     storage_temperature_critical_c: int = Field(default=65, ge=21, le=110)
+    storage_temperature_ssd_warning_c: int = Field(default=55, ge=20, le=100)
+    storage_temperature_ssd_critical_c: int = Field(default=65, ge=21, le=110)
+    storage_temperature_hdd_warning_c: int = Field(default=55, ge=20, le=100)
+    storage_temperature_hdd_critical_c: int = Field(default=65, ge=21, le=110)
     storage_wear_warning_percent: int = Field(default=80, ge=1, le=99)
     storage_wear_critical_percent: int = Field(default=95, ge=2, le=100)
     storage_used_warning_percent: int = Field(default=90, ge=1, le=99)
@@ -234,7 +238,21 @@ class AdminSettingsPayload(BaseModel):
     @model_validator(mode="after")
     def validate_storage_thresholds(self):
         pairs = [
-            (self.storage_temperature_warning_c, self.storage_temperature_critical_c, "temperature"),
+            (
+                self.storage_temperature_ssd_warning_c,
+                self.storage_temperature_ssd_critical_c,
+                "SSD temperature",
+            ),
+            (
+                self.storage_temperature_hdd_warning_c,
+                self.storage_temperature_hdd_critical_c,
+                "HDD temperature",
+            ),
+            (
+                self.storage_temperature_warning_c,
+                self.storage_temperature_critical_c,
+                "other-disk temperature",
+            ),
             (self.storage_wear_warning_percent, self.storage_wear_critical_percent, "wear"),
             (self.storage_used_warning_percent, self.storage_used_critical_percent, "used-space"),
         ]

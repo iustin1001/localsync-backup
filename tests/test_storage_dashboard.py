@@ -1,10 +1,13 @@
 from collections import namedtuple
+import json
+from types import SimpleNamespace
 
 from app.storage_dashboard import (
     StorageDashboard,
     _apply_smart_fallback,
     _match_crystaldiskinfo_record,
     _parse_smartctl_payload,
+    _read_smartctl_record,
     _read_crystaldiskinfo_records,
     build_storage_snapshot,
     volume_root,
@@ -183,7 +186,10 @@ def test_smartctl_nvme_payload_exposes_power_metrics() -> None:
             "temperature": {"current": 48},
             "power_on_time": {"hours": 31_904},
             "power_cycle_count": 108,
-            "nvme_smart_health_information_log": {"percentage_used": 0},
+            "nvme_smart_health_information_log": {
+                "percentage_used": 0,
+                "media_errors": 4,
+            },
         }
     )
 
@@ -191,7 +197,77 @@ def test_smartctl_nvme_payload_exposes_power_metrics() -> None:
     assert record["power_cycle_count"] == 108
     assert record["temperature_c"] == 48
     assert record["wear_percent"] == 0
+    assert record["disk_errors_total"] == 4
+    assert record["disk_error_source"] == "NVMe media/data integrity errors"
     assert record["smart_source"] == "smartctl"
+
+
+def test_smartctl_ata_payload_uses_error_log_when_available() -> None:
+    record = _parse_smartctl_payload(
+        {
+            "model_name": "Example HDD",
+            "serial_number": "SERIAL-1",
+            "ata_smart_error_log": {
+                "extended": {"count": 3},
+                "summary": {"count": 2},
+            },
+        }
+    )
+
+    assert record["disk_errors_total"] == 3
+    assert record["disk_error_source"] == "ATA SMART error log"
+    assert record["smart_model"] == "Example HDD"
+    assert record["smart_serial"] == "SERIAL-1"
+
+
+def test_smartctl_ata_health_counters_report_zero_without_raw_rate_noise() -> None:
+    record = _parse_smartctl_payload(
+        {
+            "ata_smart_attributes": {
+                "table": [
+                    {"id": 1, "name": "Raw_Read_Error_Rate", "raw": {"value": 999_999}},
+                    {"id": 5, "name": "Reallocated_Sector_Ct", "raw": {"value": 0, "string": "0"}},
+                    {"id": 187, "name": "Reported_Uncorrect", "raw": {"value": 0, "string": "0"}},
+                    {"id": 197, "name": "Current_Pending_Sector", "raw": {"value": 0, "string": "0"}},
+                    {"id": 198, "name": "Offline_Uncorrectable", "raw": {"value": 0, "string": "0"}},
+                    {"id": 199, "name": "UDMA_CRC_Error_Count", "raw": {"value": 0, "string": "0"}},
+                ]
+            }
+        }
+    )
+
+    assert record["disk_errors_total"] == 0
+    assert record["disk_error_source"] == "ATA SMART health counters"
+
+
+def test_smartctl_scsi_payload_keeps_read_and_write_errors() -> None:
+    record = _parse_smartctl_payload(
+        {
+            "scsi_error_counter_log": {
+                "read": {"total_uncorrected_errors": 2},
+                "write": {"total_uncorrected_errors": 1},
+            }
+        }
+    )
+
+    assert record["disk_errors_total"] == 3
+    assert record["read_errors_total"] == 2
+    assert record["write_errors_total"] == 1
+    assert record["disk_error_source"] == "SCSI uncorrected errors"
+
+
+def test_smartctl_reader_keeps_temperature_only_payload(monkeypatch) -> None:
+    payload = {"temperature": {"current": 37}}
+
+    def run(*_args, **_kwargs):
+        return SimpleNamespace(stdout=json.dumps(payload), stderr="", returncode=0)
+
+    monkeypatch.setattr("app.storage_dashboard.subprocess.run", run)
+
+    record = _read_smartctl_record("smartctl.exe", "7")
+
+    assert record is not None
+    assert record["temperature_c"] == 37
 
 
 def test_crystaldiskinfo_history_fills_missing_nvme_metrics(tmp_path) -> None:
@@ -297,6 +373,90 @@ def test_configurable_thresholds_return_exact_alert_reasons() -> None:
     assert "50 °C" in device["alerts"][0]["message"]
     assert snapshot["summary"]["health_alerts"] == 1
     assert snapshot["summary"]["warning_alerts"] == 1
+
+
+def test_temperature_thresholds_are_selected_by_storage_type() -> None:
+    groups = [
+        {"id": 7, "name": "SSD data", "paths_a": [r"C:\Data"], "paths_b": []},
+        {"id": 8, "name": "HDD data", "paths_a": [r"D:\Data"], "paths_b": []},
+        {"id": 9, "name": "Unknown data", "paths_a": [r"E:\Data"], "paths_b": []},
+    ]
+    telemetry = {
+        "c:": {
+            "root": "C:\\",
+            "disk_number": 0,
+            "name": "Example NVMe SSD",
+            "health_status": "Healthy",
+            "physical_disks": [
+                {
+                    "id": "ssd-0",
+                    "name": "Example NVMe SSD",
+                    "media_type": "SSD",
+                    "bus_type": "NVMe",
+                    "health_status": "Healthy",
+                    "temperature_c": 50,
+                }
+            ],
+        },
+        "d:": {
+            "root": "D:\\",
+            "disk_number": 1,
+            "name": "Example HDD",
+            "health_status": "Healthy",
+            "physical_disks": [
+                {
+                    "id": "hdd-1",
+                    "name": "Example HDD",
+                    "media_type": "HDD",
+                    "bus_type": "SATA",
+                    "health_status": "Healthy",
+                    "temperature_c": 50,
+                }
+            ],
+        },
+        "e:": {
+            "root": "E:\\",
+            "disk_number": 2,
+            "name": "Unclassified disk",
+            "health_status": "Healthy",
+            "physical_disks": [
+                {
+                    "id": "unknown-2",
+                    "name": "Unclassified disk",
+                    "media_type": "Unknown",
+                    "bus_type": "Unknown",
+                    "health_status": "Healthy",
+                    "temperature_c": 50,
+                }
+            ],
+        },
+    }
+
+    snapshot = build_storage_snapshot(
+        groups,
+        telemetry,
+        thresholds={
+            "storage_temperature_warning_c": 48,
+            "storage_temperature_critical_c": 70,
+            "storage_temperature_ssd_warning_c": 55,
+            "storage_temperature_ssd_critical_c": 70,
+            "storage_temperature_hdd_warning_c": 45,
+            "storage_temperature_hdd_critical_c": 60,
+        },
+        disk_usage=lambda _root: Usage(total=100, used=20, free=80),
+    )
+
+    devices = {device["roots"][0]: device for device in snapshot["devices"]}
+    ssd = devices["C:\\"]["physical_disks"][0]
+    hdd = devices["D:\\"]["physical_disks"][0]
+    unknown = devices["E:\\"]["physical_disks"][0]
+
+    assert ssd["alert_level"] == "healthy"
+    assert not any(alert["code"] == "temperature" for alert in ssd["alerts"])
+    assert hdd["alert_level"] == "warning"
+    assert "HDD warning threshold of 45" in hdd["alerts"][0]["message"]
+    assert unknown["alert_level"] == "warning"
+    assert "other-disk warning threshold of 48" in unknown["alerts"][0]["message"]
 
 
 def test_dashboard_cache_expires_and_invalidates_when_group_paths_change() -> None:

@@ -9,9 +9,8 @@ set "VENV_PYTHON=%VENV_DIR%\Scripts\python.exe"
 set "VENV_PYTHONW=%VENV_DIR%\Scripts\pythonw.exe"
 set "RUN_SCRIPT=%PROJECT_DIR%run.py"
 set "REQUIREMENTS_FILE=%PROJECT_DIR%requirements.txt"
-set "RESTART_SCRIPT=%SCRIPT_DIR%LocalSync_restart.bat"
-set "STARTUP_DIR=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup"
-set "STARTUP_LINK=%STARTUP_DIR%\%SERVICE_NAME%.lnk"
+set "TASK_HELPER=%SCRIPT_DIR%LocalSync_task.ps1"
+set "POWERSHELL_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 set "CHECK_ONLY="
 if /i "%~1"=="--check-only" set "CHECK_ONLY=1"
 
@@ -31,13 +30,17 @@ if not exist "%REQUIREMENTS_FILE%" (
     echo         %REQUIREMENTS_FILE%
     goto :failed
 )
+if not exist "%TASK_HELPER%" (
+    echo [ERROR] The Windows scheduled-task helper was not found at:
+    echo         %TASK_HELPER%
+    goto :failed
+)
 if not defined APPDATA (
     echo [ERROR] Windows did not provide an APPDATA directory for this account.
     goto :failed
 )
-where powershell.exe >nul 2>&1
-if errorlevel 1 (
-    echo [ERROR] Windows PowerShell is required to create the Startup shortcut.
+if not exist "%POWERSHELL_EXE%" (
+    echo [ERROR] Windows PowerShell is required to register elevated startup.
     echo         Install or repair Windows PowerShell, then run this script again.
     goto :failed
 )
@@ -150,58 +153,21 @@ if defined CHECK_ONLY (
     exit /b 0
 )
 
-echo [6/6] Enabling Windows startup...
-if not exist "%STARTUP_DIR%" mkdir "%STARTUP_DIR%"
+echo [6/6] Registering elevated Windows startup...
+echo       Windows may request administrator approval once.
+"%POWERSHELL_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%TASK_HELPER%" -Action Enable
 if errorlevel 1 (
-    echo [ERROR] The Windows Startup folder could not be created:
-    echo         %STARTUP_DIR%
+    echo [ERROR] Elevated Windows startup could not be enabled for %SERVICE_NAME%.
     goto :failed
 )
-
-set "LOCALSYNC_STARTUP_LINK=%STARTUP_LINK%"
-set "LOCALSYNC_PYTHON_EXE=%VENV_PYTHONW%"
-set "LOCALSYNC_RUN_SCRIPT=%RUN_SCRIPT%"
-set "LOCALSYNC_PROJECT_DIR=%PROJECT_DIR%"
-
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
-    "$ErrorActionPreference = 'Stop';" ^
-    "$shell = New-Object -ComObject WScript.Shell;" ^
-    "$shortcut = $shell.CreateShortcut($env:LOCALSYNC_STARTUP_LINK);" ^
-    "$shortcut.TargetPath = $env:LOCALSYNC_PYTHON_EXE;" ^
-    "$shortcut.Arguments = [char]34 + $env:LOCALSYNC_RUN_SCRIPT + [char]34;" ^
-    "$shortcut.WorkingDirectory = $env:LOCALSYNC_PROJECT_DIR;" ^
-    "$shortcut.WindowStyle = 7;" ^
-    "$shortcut.Description = 'Start LocalSync automatically when Windows signs in';" ^
-    "$shortcut.Save()"
-if errorlevel 1 (
-    echo [ERROR] Windows startup could not be enabled for %SERVICE_NAME%.
-    goto :failed
-)
-
-echo       Startup registration created.
-echo       Starting LocalSync immediately...
-set "ENABLE_NO_PAUSE=%LOCALSYNC_NO_PAUSE%"
-set "LOCALSYNC_NO_PAUSE=1"
-call "%RESTART_SCRIPT%" --skip-preflight
-set "START_RESULT=%ERRORLEVEL%"
-set "LOCALSYNC_NO_PAUSE=%ENABLE_NO_PAUSE%"
-if not "%START_RESULT%"=="0" goto :start_failed
 
 if defined PROJECT_OPEN popd
 echo.
-echo %SERVICE_NAME% startup is ENABLED.
+echo %SERVICE_NAME% elevated startup is ENABLED.
 echo All required components were checked successfully.
-echo LocalSync is running now and will also start when this account signs in.
+echo LocalSync is running as administrator now and will do so whenever this account signs in.
 if not defined LOCALSYNC_NO_PAUSE pause
 exit /b 0
-
-:start_failed
-if defined PROJECT_OPEN popd
-echo.
-echo [ERROR] Windows startup was enabled, but LocalSync could not be started now.
-echo Run "%RESTART_SCRIPT%" to retry and view the diagnostic message.
-if not defined LOCALSYNC_NO_PAUSE pause
-exit /b 1
 
 :failed
 if defined PROJECT_OPEN popd

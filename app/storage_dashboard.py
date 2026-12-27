@@ -17,6 +17,10 @@ from typing import Any
 DEFAULT_STORAGE_THRESHOLDS = {
     "storage_temperature_warning_c": 55,
     "storage_temperature_critical_c": 65,
+    "storage_temperature_ssd_warning_c": 55,
+    "storage_temperature_ssd_critical_c": 65,
+    "storage_temperature_hdd_warning_c": 55,
+    "storage_temperature_hdd_critical_c": 65,
     "storage_wear_warning_percent": 80,
     "storage_wear_critical_percent": 95,
     "storage_used_warning_percent": 90,
@@ -24,6 +28,19 @@ DEFAULT_STORAGE_THRESHOLDS = {
     "storage_error_warning_count": 1,
 }
 _SEVERITY_RANK = {"healthy": 0, "warning": 1, "critical": 2}
+_SMART_METRIC_FIELDS = (
+    "power_on_hours",
+    "power_cycle_count",
+    "temperature_c",
+    "wear_percent",
+    "disk_errors_total",
+    "read_errors_total",
+    "write_errors_total",
+)
+# ATA attributes whose raw values are useful health/error counters.  Raw read
+# and seek error rates (IDs 1 and 7) are deliberately excluded because some
+# vendors encode large, non-error metadata in those fields.
+_ATA_ERROR_ATTRIBUTE_IDS = {5, 10, 184, 187, 188, 196, 197, 198, 199}
 
 
 POWERSHELL_STORAGE_QUERY = r"""
@@ -48,7 +65,16 @@ try { $logicalLinks = @(Get-CimInstance Win32_LogicalDiskToPartition) } catch { 
 function Get-PhysicalDiskRecord {
     param($PhysicalDisk)
     $reliability = $null
-    try { $reliability = Get-StorageReliabilityCounter -PhysicalDisk $PhysicalDisk } catch {}
+    $reliabilityError = $null
+    try { $reliability = Get-StorageReliabilityCounter -PhysicalDisk $PhysicalDisk } catch { $reliabilityError = $_.Exception.Message }
+    $hasReliabilityData = $reliability -and @(
+        $reliability.Temperature,
+        $reliability.Wear,
+        $reliability.PowerOnHours,
+        $reliability.ReadErrorsTotal,
+        $reliability.WriteErrorsTotal,
+        $reliability.StartStopCycleCount
+    ).Where({ $null -ne $_ }).Count -gt 0
     return [ordered]@{
         id = if ($PhysicalDisk.UniqueId) { [string]$PhysicalDisk.UniqueId } else { [string]$PhysicalDisk.DeviceId }
         device_id = [string]$PhysicalDisk.DeviceId
@@ -66,8 +92,11 @@ function Get-PhysicalDiskRecord {
         wear_percent = if ($reliability -and $null -ne $reliability.Wear) { [int]$reliability.Wear } else { $null }
         power_on_hours = if ($reliability -and $null -ne $reliability.PowerOnHours) { [int64]$reliability.PowerOnHours } else { $null }
         power_cycle_count = $null
-        smart_source = if ($reliability) { 'Windows storage' } else { $null }
+        start_stop_cycle_count = if ($reliability -and $null -ne $reliability.StartStopCycleCount) { [int64]$reliability.StartStopCycleCount } else { $null }
+        smart_source = if ($hasReliabilityData) { 'Windows storage' } else { $null }
         smart_updated_at = $null
+        reliability_error = $reliabilityError
+        disk_errors_total = $null
         read_errors_total = if ($reliability -and $null -ne $reliability.ReadErrorsTotal) { [int64]$reliability.ReadErrorsTotal } else { $null }
         write_errors_total = if ($reliability -and $null -ne $reliability.WriteErrorsTotal) { [int64]$reliability.WriteErrorsTotal } else { $null }
     }
@@ -181,6 +210,99 @@ def _first_smart_number(containers: list[dict[str, Any]], *keys: str) -> int | N
     return None
 
 
+def _nested_mapping(container: dict[str, Any], key: str) -> dict[str, Any]:
+    value = container.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _ata_attribute_raw_number(attribute: dict[str, Any]) -> int | None:
+    raw = _nested_mapping(attribute, "raw")
+    raw_text = str(raw.get("string") or "").strip()
+    if raw_text:
+        try:
+            value = int(raw_text.split()[0], 0)
+        except ValueError:
+            pass
+        else:
+            return value if value >= 0 else None
+    return _first_smart_number([raw], "value")
+
+
+def _smartctl_error_metrics(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return comparable error totals while preserving protocol semantics."""
+
+    nvme = _nested_mapping(payload, "nvme_smart_health_information_log")
+    media_errors = _first_smart_number([nvme], "media_errors")
+    if media_errors is not None:
+        return {
+            "disk_errors_total": media_errors,
+            "read_errors_total": None,
+            "write_errors_total": None,
+            "disk_error_source": "NVMe media/data integrity errors",
+        }
+
+    scsi = _nested_mapping(payload, "scsi_error_counter_log")
+    scsi_read = _first_smart_number(
+        [_nested_mapping(scsi, "read")], "total_uncorrected_errors"
+    )
+    scsi_write = _first_smart_number(
+        [_nested_mapping(scsi, "write")], "total_uncorrected_errors"
+    )
+    if scsi_read is not None or scsi_write is not None:
+        return {
+            "disk_errors_total": (scsi_read or 0) + (scsi_write or 0),
+            "read_errors_total": scsi_read,
+            "write_errors_total": scsi_write,
+            "disk_error_source": "SCSI uncorrected errors",
+        }
+
+    ata_log = _nested_mapping(payload, "ata_smart_error_log")
+    extended_count = _first_smart_number(
+        [_nested_mapping(ata_log, "extended")], "count"
+    )
+    summary_count = _first_smart_number(
+        [_nested_mapping(ata_log, "summary")], "count"
+    )
+    ata_error_count = extended_count if extended_count is not None else summary_count
+    if ata_error_count is not None:
+        return {
+            "disk_errors_total": ata_error_count,
+            "read_errors_total": None,
+            "write_errors_total": None,
+            "disk_error_source": "ATA SMART error log",
+        }
+
+    attributes = _nested_mapping(payload, "ata_smart_attributes").get("table")
+    attributes = attributes if isinstance(attributes, list) else []
+    health_counters: list[int] = []
+    for attribute in attributes:
+        if not isinstance(attribute, dict):
+            continue
+        try:
+            attribute_id = int(attribute.get("id"))
+        except (TypeError, ValueError):
+            continue
+        if attribute_id not in _ATA_ERROR_ATTRIBUTE_IDS:
+            continue
+        value = _ata_attribute_raw_number(attribute)
+        if value is not None:
+            health_counters.append(value)
+    if health_counters:
+        return {
+            "disk_errors_total": sum(health_counters),
+            "read_errors_total": None,
+            "write_errors_total": None,
+            "disk_error_source": "ATA SMART health counters",
+        }
+
+    return {
+        "disk_errors_total": None,
+        "read_errors_total": None,
+        "write_errors_total": None,
+        "disk_error_source": None,
+    }
+
+
 def _parse_smartctl_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Normalize the useful ATA/NVMe fields from smartctl JSON output."""
 
@@ -205,16 +327,25 @@ def _parse_smartctl_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "wear_percent": _first_smart_number(
             containers, "percentage_used", "percent_used"
         ),
+        **_smartctl_error_metrics(payload),
         "smart_source": "smartctl",
         "smart_updated_at": None,
+        "smart_model": str(payload.get("model_name") or "").strip() or None,
+        "smart_serial": str(payload.get("serial_number") or "").strip() or None,
+        "smart_device": str(_nested_mapping(payload, "device").get("name") or "").strip()
+        or None,
     }
 
 
 def _find_smartctl() -> str | None:
+    configured = str(os.environ.get("LOCALSYNC_SMARTCTL_PATH") or "").strip().strip('"')
+    if configured and Path(configured).is_file():
+        return configured
     executable = shutil.which("smartctl.exe") or shutil.which("smartctl")
     if executable:
         return executable
-    candidates: list[Path] = []
+    project_root = Path(__file__).resolve().parent.parent
+    candidates: list[Path] = [project_root / "tools" / "smartctl.exe"]
     for variable in ("ProgramFiles", "ProgramFiles(x86)"):
         base = os.environ.get(variable)
         if base:
@@ -251,7 +382,7 @@ def _read_smartctl_record(executable: str, device_id: str) -> dict[str, Any] | N
     if not isinstance(payload, dict) or not payload:
         return None
     record = _parse_smartctl_payload(payload)
-    return record if any(record.get(key) is not None for key in ("power_on_hours", "power_cycle_count")) else None
+    return record if any(record.get(key) is not None for key in _SMART_METRIC_FIELDS) else None
 
 
 def _crystaldiskinfo_install_locations() -> list[Path]:
@@ -395,14 +526,52 @@ def _apply_smart_fallback(member: dict[str, Any], record: dict[str, Any] | None)
     if not record:
         return False
     changed = False
-    for field in ("power_on_hours", "power_cycle_count", "temperature_c", "wear_percent"):
+    for field in _SMART_METRIC_FIELDS:
         if member.get(field) is None and record.get(field) is not None:
             member[field] = record[field]
             changed = True
+    if member.get("disk_error_source") is None and record.get("disk_error_source"):
+        member["disk_error_source"] = record["disk_error_source"]
     if changed:
         member["smart_source"] = record.get("smart_source")
         member["smart_updated_at"] = record.get("smart_updated_at")
     return changed
+
+
+def _smartctl_record_matches_member(
+    member: dict[str, Any], record: dict[str, Any] | None
+) -> bool:
+    if not record:
+        return False
+    member_serial = _usable_serial_token(member.get("serial"))
+    record_serial = _usable_serial_token(record.get("smart_serial"))
+    if member_serial and record_serial and member_serial != record_serial:
+        return False
+    member_model = _identity_token(member.get("name"))
+    record_model = _identity_token(record.get("smart_model"))
+    if member_model and record_model and member_model != record_model:
+        return False
+    return bool(
+        (member_serial and record_serial)
+        or (member_model and record_model)
+        or (not record_serial and not record_model)
+    )
+
+
+def _smart_metrics_complete(member: dict[str, Any]) -> bool:
+    base_complete = all(
+        member.get(field) is not None
+        for field in ("power_on_hours", "power_cycle_count", "temperature_c")
+    )
+    errors_complete = member.get("disk_errors_total") is not None or any(
+        member.get(field) is not None
+        for field in ("read_errors_total", "write_errors_total")
+    )
+    wear_complete = (
+        str(member.get("media_type") or "").upper() != "SSD"
+        or member.get("wear_percent") is not None
+    )
+    return base_complete and errors_complete and wear_complete
 
 
 def _enrich_smart_telemetry(telemetry: dict[str, dict[str, Any]]) -> None:
@@ -418,14 +587,16 @@ def _enrich_smart_telemetry(telemetry: dict[str, dict[str, Any]]) -> None:
     smartctl_cache: dict[str, dict[str, Any] | None] = {}
     unresolved: list[dict[str, Any]] = []
     for member in members:
-        if member.get("power_on_hours") is not None and member.get("power_cycle_count") is not None:
+        if _smart_metrics_complete(member):
             continue
         device_id = str(member.get("device_id") or "")
         if smartctl and device_id:
             if device_id not in smartctl_cache:
                 smartctl_cache[device_id] = _read_smartctl_record(smartctl, device_id)
-            _apply_smart_fallback(member, smartctl_cache[device_id])
-        if member.get("power_on_hours") is None or member.get("power_cycle_count") is None:
+            record = smartctl_cache[device_id]
+            if _smartctl_record_matches_member(member, record):
+                _apply_smart_fallback(member, record)
+        if not _smart_metrics_complete(member):
             unresolved.append(member)
 
     if unresolved:
@@ -570,6 +741,34 @@ def _load_windows_telemetry() -> tuple[dict[str, dict[str, Any]], list[str]]:
                 existing.setdefault("physical_disks", []).append(member)
                 known_member_ids.add(member_id)
     _enrich_smart_telemetry(telemetry)
+    unresolved_members: list[dict[str, Any]] = []
+    seen_member_ids: set[int] = set()
+    for item in telemetry.values():
+        for member in item.get("physical_disks") or []:
+            if (
+                isinstance(member, dict)
+                and id(member) not in seen_member_ids
+                and not _smart_metrics_complete(member)
+            ):
+                seen_member_ids.add(id(member))
+                unresolved_members.append(member)
+    if unresolved_members:
+        access_denied = any(
+            "access" in str(member.get("reliability_error") or "").casefold()
+            and "denied" in str(member.get("reliability_error") or "").casefold()
+            for member in unresolved_members
+        )
+        if access_denied:
+            warnings.append(
+                "Windows denied access to built-in SMART reliability counters for "
+                f"{len(unresolved_members)} disk(s). Install smartmontools for direct reads "
+                "without elevating the LocalSync server."
+            )
+        else:
+            warnings.append(
+                f"Complete SMART telemetry is unavailable for {len(unresolved_members)} disk(s); "
+                "the drive or storage controller may not expose every counter."
+            )
     return telemetry, warnings
 
 
@@ -614,19 +813,55 @@ def _physical_disk_record(member: dict[str, Any], index: int, root: str) -> dict
         "wear_percent": _safe_number(member.get("wear_percent")),
         "power_on_hours": _safe_number(member.get("power_on_hours")),
         "power_cycle_count": _safe_number(member.get("power_cycle_count")),
+        "start_stop_cycle_count": _safe_number(member.get("start_stop_cycle_count")),
         "smart_source": str(member.get("smart_source") or "").strip() or None,
         "smart_updated_at": str(member.get("smart_updated_at") or "").strip() or None,
+        "disk_errors_total": _safe_number(member.get("disk_errors_total")),
+        "disk_error_source": str(member.get("disk_error_source") or "").strip() or None,
         "read_errors_total": _safe_number(member.get("read_errors_total")),
         "write_errors_total": _safe_number(member.get("write_errors_total")),
+        "reliability_error": str(member.get("reliability_error") or "").strip() or None,
     }
 
 
 def storage_thresholds(settings: dict[str, Any] | None = None) -> dict[str, int]:
     source = settings or {}
-    return {
+    thresholds = {
         key: _safe_number(source.get(key)) or default
         for key, default in DEFAULT_STORAGE_THRESHOLDS.items()
     }
+    # Settings created before per-type temperatures existed may not contain
+    # the new keys.  In that case, inherit the configured global values rather
+    # than silently reverting an administrator's custom thresholds.
+    for media_type in ("ssd", "hdd"):
+        for severity in ("warning", "critical"):
+            key = f"storage_temperature_{media_type}_{severity}_c"
+            if _safe_number(source.get(key)) is None:
+                thresholds[key] = thresholds[f"storage_temperature_{severity}_c"]
+    return thresholds
+
+
+def _temperature_thresholds_for(
+    item: dict[str, Any], thresholds: dict[str, int]
+) -> tuple[int, int, str]:
+    media_type = _media_type(item.get("media_type"), item.get("bus_type"), "")
+    if media_type == "SSD":
+        return (
+            thresholds["storage_temperature_ssd_warning_c"],
+            thresholds["storage_temperature_ssd_critical_c"],
+            "SSD",
+        )
+    if media_type == "HDD":
+        return (
+            thresholds["storage_temperature_hdd_warning_c"],
+            thresholds["storage_temperature_hdd_critical_c"],
+            "HDD",
+        )
+    return (
+        thresholds["storage_temperature_warning_c"],
+        thresholds["storage_temperature_critical_c"],
+        "other-disk",
+    )
 
 
 def _alert_level(alerts: list[dict[str, Any]]) -> str:
@@ -635,6 +870,17 @@ def _alert_level(alerts: list[dict[str, Any]]) -> str:
         key=lambda severity: _SEVERITY_RANK.get(severity, 0),
         default="healthy",
     )
+
+
+def _reported_disk_errors(item: dict[str, Any]) -> int | None:
+    direct_total = _safe_number(item.get("disk_errors_total"))
+    if direct_total is not None:
+        return direct_total
+    read_errors = _safe_number(item.get("read_errors_total"))
+    write_errors = _safe_number(item.get("write_errors_total"))
+    if read_errors is None and write_errors is None:
+        return None
+    return (read_errors or 0) + (write_errors or 0)
 
 
 def _evaluate_storage_alerts(
@@ -658,18 +904,21 @@ def _evaluate_storage_alerts(
     if include_hardware_metrics:
         temperature = item.get("temperature_c")
         if temperature is not None:
-            if temperature >= thresholds["storage_temperature_critical_c"]:
+            temperature_warning, temperature_critical, temperature_type = (
+                _temperature_thresholds_for(item, thresholds)
+            )
+            if temperature >= temperature_critical:
                 add(
                     "temperature",
                     "critical",
-                    f"Temperature {temperature} °C reached the critical threshold of {thresholds['storage_temperature_critical_c']} °C.",
+                    f"Temperature {temperature} °C reached the {temperature_type} critical threshold of {temperature_critical} °C.",
                     temperature,
                 )
-            elif temperature >= thresholds["storage_temperature_warning_c"]:
+            elif temperature >= temperature_warning:
                 add(
                     "temperature",
                     "warning",
-                    f"Temperature {temperature} °C reached the warning threshold of {thresholds['storage_temperature_warning_c']} °C.",
+                    f"Temperature {temperature} °C reached the {temperature_type} warning threshold of {temperature_warning} °C.",
                     temperature,
                 )
 
@@ -690,8 +939,8 @@ def _evaluate_storage_alerts(
                     wear,
                 )
 
-        error_count = (item.get("read_errors_total") or 0) + (item.get("write_errors_total") or 0)
-        if error_count >= thresholds["storage_error_warning_count"]:
+        error_count = _reported_disk_errors(item)
+        if error_count is not None and error_count >= thresholds["storage_error_warning_count"]:
             add(
                 "errors",
                 "critical",
@@ -785,8 +1034,11 @@ def build_storage_snapshot(
                 "wear_percent": _safe_number(hardware.get("wear_percent")),
                 "power_on_hours": _safe_number(hardware.get("power_on_hours")),
                 "power_cycle_count": _safe_number(hardware.get("power_cycle_count")),
+                "start_stop_cycle_count": _safe_number(hardware.get("start_stop_cycle_count")),
                 "smart_source": hardware.get("smart_source") or None,
                 "smart_updated_at": hardware.get("smart_updated_at") or None,
+                "disk_errors_total": _safe_number(hardware.get("disk_errors_total")),
+                "disk_error_source": hardware.get("disk_error_source") or None,
                 "read_errors_total": _safe_number(hardware.get("read_errors_total")),
                 "write_errors_total": _safe_number(hardware.get("write_errors_total")),
                 "physical_disks": {},
@@ -842,6 +1094,8 @@ def build_storage_snapshot(
         wear_values = [item["wear_percent"] for item in physical_disks if item["wear_percent"] is not None]
         power_hours = [item["power_on_hours"] for item in physical_disks if item["power_on_hours"] is not None]
         power_cycles = [item["power_cycle_count"] for item in physical_disks if item["power_cycle_count"] is not None]
+        start_stop_cycles = [item["start_stop_cycle_count"] for item in physical_disks if item["start_stop_cycle_count"] is not None]
+        disk_errors = [item["disk_errors_total"] for item in physical_disks if item["disk_errors_total"] is not None]
         read_errors = [item["read_errors_total"] for item in physical_disks if item["read_errors_total"] is not None]
         write_errors = [item["write_errors_total"] for item in physical_disks if item["write_errors_total"] is not None]
         if temperatures:
@@ -852,6 +1106,19 @@ def build_storage_snapshot(
             device["power_on_hours"] = max(power_hours)
         if power_cycles:
             device["power_cycle_count"] = max(power_cycles)
+        if start_stop_cycles:
+            device["start_stop_cycle_count"] = max(start_stop_cycles)
+        if disk_errors:
+            device["disk_errors_total"] = sum(disk_errors)
+            error_sources = {
+                item["disk_error_source"]
+                for item in physical_disks
+                if item["disk_errors_total"] is not None and item["disk_error_source"]
+            }
+            if error_sources:
+                device["disk_error_source"] = (
+                    next(iter(error_sources)) if len(error_sources) == 1 else "Multiple SMART counters"
+                )
         smart_sources = sorted({item["smart_source"] for item in physical_disks if item["smart_source"]})
         if smart_sources:
             device["smart_source"] = smart_sources[0] if len(smart_sources) == 1 else "Multiple SMART sources"

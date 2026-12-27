@@ -1,26 +1,30 @@
 @echo off
-rem Disable startup without stopping the current LocalSync process.
+rem Disable elevated startup without stopping the current LocalSync process.
 setlocal EnableExtensions
 
 set "SERVICE_NAME=LocalSync"
-set "STARTUP_LINK=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\%SERVICE_NAME%.lnk"
+set "SCRIPT_DIR=%~dp0"
+set "TASK_HELPER=%SCRIPT_DIR%LocalSync_task.ps1"
+set "POWERSHELL_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 
-if not exist "%STARTUP_LINK%" (
-    echo %SERVICE_NAME% startup is already DISABLED.
-    echo The current LocalSync process was not changed.
-    if not defined LOCALSYNC_NO_PAUSE pause
-    exit /b 0
+if not exist "%TASK_HELPER%" (
+    echo [ERROR] The Windows scheduled-task helper was not found:
+    echo         %TASK_HELPER%
+    goto :failed
 )
 
-del /f /q "%STARTUP_LINK%"
+"%POWERSHELL_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%TASK_HELPER%" -Action Disable
 if errorlevel 1 (
-    echo [ERROR] Windows startup could not be disabled for %SERVICE_NAME%.
-    if not defined LOCALSYNC_NO_PAUSE pause
-    exit /b 1
+    echo [ERROR] Elevated Windows startup could not be disabled for %SERVICE_NAME%.
+    goto :failed
 )
 
-echo %SERVICE_NAME% startup is DISABLED.
+echo %SERVICE_NAME% elevated startup is DISABLED.
 echo It will not start automatically at the next Windows sign-in.
 echo The current LocalSync process was not changed.
 if not defined LOCALSYNC_NO_PAUSE pause
 exit /b 0
+
+:failed
+if not defined LOCALSYNC_NO_PAUSE pause
+exit /b 1

@@ -753,17 +753,25 @@ function formatCount(value) {
 
 function storageDeviceTone(device) {
   if (!device.available) return "unavailable";
-  if (["warning", "critical"].includes(device.alert_level)) return device.alert_level;
+  if (["healthy", "warning", "critical"].includes(device.alert_level)) return device.alert_level;
   const hardwareTone = storageHardwareTone(device);
   if (hardwareTone !== "healthy") return hardwareTone;
   if (device.percent_used >= 90) return "warning";
   return "healthy";
 }
 
+function storageErrorCount(item) {
+  if (item.disk_errors_total !== null && item.disk_errors_total !== undefined) {
+    return item.disk_errors_total;
+  }
+  if (item.read_errors_total === null && item.write_errors_total === null) return null;
+  return (item.read_errors_total || 0) + (item.write_errors_total || 0);
+}
+
 function storageHardwareTone(item) {
-  if (["warning", "critical"].includes(item.alert_level)) return item.alert_level;
+  if (["healthy", "warning", "critical"].includes(item.alert_level)) return item.alert_level;
   const health = String(item.health_status || "unknown").toLowerCase();
-  const errors = (item.read_errors_total || 0) + (item.write_errors_total || 0);
+  const errors = storageErrorCount(item) || 0;
   if (["unhealthy", "critical", "failed", "warning"].includes(health) || errors > 0 || (item.temperature_c !== null && item.temperature_c >= 65)) return "critical";
   if ((health !== "healthy" && health !== "unknown") || (item.temperature_c !== null && item.temperature_c >= 55) || (item.wear_percent !== null && item.wear_percent >= 80)) return "warning";
   return "healthy";
@@ -839,9 +847,8 @@ function createPhysicalDiskCard(member, index) {
 
   const metrics = document.createElement("div");
   metrics.className = "storage-member-metrics";
-  const errors = member.read_errors_total === null && member.write_errors_total === null
-    ? "Not reported"
-    : String((member.read_errors_total || 0) + (member.write_errors_total || 0));
+  const memberErrorCount = storageErrorCount(member);
+  const errors = memberErrorCount === null ? "Not reported" : String(memberErrorCount);
   metrics.append(
     createStorageMetric(member.temperature_c === null ? "Not reported" : `${member.temperature_c} °C`, "Temperature", hasStorageAlert(member, "temperature")),
     createStorageMetric(formatPowerOnHours(member.power_on_hours), "Power-on time"),
@@ -911,9 +918,8 @@ function createStorageDeviceCard(device) {
   metrics.className = "storage-metrics";
   const temperature = device.temperature_c === null ? "Not reported" : `${device.temperature_c} °C`;
   const wear = device.wear_percent === null ? "Not reported" : `${device.wear_percent}% used`;
-  const errorCount = device.read_errors_total === null && device.write_errors_total === null
-    ? "Not reported"
-    : String((device.read_errors_total || 0) + (device.write_errors_total || 0));
+  const reportedErrorCount = storageErrorCount(device);
+  const errorCount = reportedErrorCount === null ? "Not reported" : String(reportedErrorCount);
   metrics.append(
     createStorageMetric(temperature, device.is_redundant ? "Hottest disk" : "Temperature", hasStorageAlert(device, "temperature")),
     createStorageMetric(wear, device.is_redundant ? "Highest wear" : "SSD wear", hasStorageAlert(device, "wear")),
