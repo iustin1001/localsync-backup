@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import time
 
 from fastapi.testclient import TestClient
 import pytest
 
-from app import main as main_module
+from app import __version__, main as main_module
 from app.main import app
 from app.security import FREE_ATTEMPTS, LoginThrottle
 from conftest import held_open, windows_only
@@ -185,6 +186,15 @@ def test_other_websites_cannot_change_anything(client: TestClient) -> None:
     assert blocked.status_code == 403
     assert client.get("/api/groups").status_code == 200
     assert client.post("/api/auth/logout", headers={"Sec-Fetch-Site": "same-origin"}).status_code == 204
+
+
+def test_pages_and_service_agree_on_the_version(client: TestClient) -> None:
+    """A page shows an update notice when the running service has another version."""
+
+    assert client.get("/api/config").json()["version"] == __version__
+    for page in ("/", "/admin"):
+        versions = set(re.findall(r"/static/[\w.]+\?v=([^\"]+)", client.get(page).text))
+        assert versions == {__version__}
 
 
 def test_pages_are_protected_by_browser_policies(client: TestClient) -> None:

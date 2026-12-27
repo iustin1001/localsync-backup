@@ -1,4 +1,8 @@
+// The page and the service are updated together, but only a restart loads the new service.
+const PAGE_VERSION = new URL(document.currentScript.src).searchParams.get("v");
+
 const elements = {
+  updateNotice: document.querySelector("#update-notice"),
   storageSummary: document.querySelector("#storage-summary"),
   storageDevices: document.querySelector("#storage-devices"),
   storageWarning: document.querySelector("#storage-warning"),
@@ -1477,6 +1481,7 @@ async function initialize() {
       api("/api/groups"),
       api("/api/remote-endpoints"),
     ]);
+    elements.updateNotice.classList.toggle("hidden", config.version === PAGE_VERSION);
     state.historyPageSize = config.default_history_page_size;
     state.defaultMonitorInterval = config.default_monitor_interval_seconds;
     state.previewTimeoutSeconds = config.preview_timeout_seconds;
