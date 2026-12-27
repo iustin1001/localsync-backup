@@ -13,6 +13,8 @@ import threading
 import time
 from typing import Any
 
+from .windows_shell import powershell_path
+
 
 DEFAULT_STORAGE_THRESHOLDS = {
     "storage_temperature_warning_c": 55,
@@ -646,7 +648,7 @@ def _load_windows_telemetry() -> tuple[dict[str, dict[str, Any]], list[str]]:
     try:
         result = subprocess.run(
             [
-                "powershell.exe",
+                powershell_path(),
                 "-NoProfile",
                 "-NonInteractive",
                 "-ExecutionPolicy",

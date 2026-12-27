@@ -3,7 +3,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 import pytest
 
-from app import main as main_module
+from app import __version__, main as main_module
 from app.main import app
 
 
@@ -22,7 +22,7 @@ def authenticated_client(tmp_path: Path, monkeypatch):
 def test_health_is_public(authenticated_client: TestClient) -> None:
     response = authenticated_client.get("/api/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    assert response.json() == {"status": "ok", "version": __version__}
 
 
 def test_storage_dashboard_is_authenticated_and_returns_snapshot(
@@ -270,18 +270,19 @@ def test_storage_threshold_validation_and_telegram_configuration(
 def test_server_directory_browser_lists_only_directories(
     tmp_path: Path, authenticated_client: TestClient
 ) -> None:
-    (tmp_path / "alpha").mkdir()
-    (tmp_path / "Beta").mkdir()
-    (tmp_path / "file.txt").write_text("not a directory", encoding="utf-8")
+    folder = tmp_path / "browsed"
+    (folder / "alpha").mkdir(parents=True)
+    (folder / "Beta").mkdir()
+    (folder / "file.txt").write_text("not a directory", encoding="utf-8")
 
     response = authenticated_client.post(
-        "/api/browse-directories", json={"path": str(tmp_path)}
+        "/api/browse-directories", json={"path": str(folder)}
     )
 
     assert response.status_code == 200
     result = response.json()
-    assert result["current_path"] == str(tmp_path.resolve())
-    assert result["parent_path"] == str(tmp_path.parent.resolve())
+    assert result["current_path"] == str(folder.resolve())
+    assert result["parent_path"] == str(tmp_path.resolve())
     assert [entry["name"] for entry in result["entries"]] == ["alpha", "Beta"]
     assert all(Path(entry["path"]).is_dir() for entry in result["entries"])
     assert result["root_view"] is False

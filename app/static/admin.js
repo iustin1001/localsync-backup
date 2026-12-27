@@ -1,4 +1,16 @@
 const elements = {
+  systemSummary: document.querySelector("#system-summary"),
+  systemFacts: document.querySelector("#system-facts"),
+  serviceLog: document.querySelector("#service-log"),
+  serviceLogPath: document.querySelector("#service-log-path"),
+  serviceLogLines: document.querySelector("#service-log-lines"),
+  refreshLog: document.querySelector("#refresh-log"),
+  retryAttempts: document.querySelector("#retry-attempts"),
+  retryDelay: document.querySelector("#retry-delay"),
+  lockWait: document.querySelector("#lock-wait"),
+  deleteLimit: document.querySelector("#delete-limit"),
+  alertRepeat: document.querySelector("#alert-repeat"),
+  databaseBackups: document.querySelector("#database-backups"),
   settingsForm: document.querySelector("#settings-form"),
   historyRetention: document.querySelector("#history-retention"),
   defaultPageSize: document.querySelector("#default-page-size"),
@@ -100,8 +112,60 @@ async function api(path, options = {}) {
   return data;
 }
 
+function moment(timestamp) {
+  return timestamp ? new Date(timestamp * 1000).toLocaleString() : "Not yet";
+}
+
+async function loadSystemStatus() {
+  try {
+    const system = await api("/api/system");
+    const facts = [
+      ["Version", `LocalSync ${system.version}`],
+      ["Running since", moment(system.started_at)],
+      ["Scheduler", system.scheduler_healthy ? "Working" : "Not responding", !system.scheduler_healthy],
+      ["Administrator rights", system.elevated ? "Yes" : "No", !system.elevated],
+      ["Snapshots of files in use", system.snapshots_available ? "Available" : system.snapshots_problem, !system.snapshots_available],
+      ["Last database backup", moment(system.last_database_backup_at)],
+      ["System", `${system.platform} · Python ${system.python}`],
+    ];
+    elements.systemFacts.replaceChildren(...facts.map(([label, value, problem]) => {
+      const item = document.createElement("div");
+      if (problem) item.className = "problem";
+      const term = document.createElement("dt");
+      term.textContent = label;
+      const description = document.createElement("dd");
+      description.textContent = value;
+      item.append(term, description);
+      return item;
+    }));
+    const problems = facts.filter(fact => fact[2]).length;
+    elements.systemSummary.textContent = problems
+      ? "Some features are limited. The marked items explain why."
+      : "Everything LocalSync needs is available.";
+  } catch (error) {
+    elements.systemSummary.textContent = error.message;
+  }
+}
+
+async function loadServiceLog() {
+  try {
+    const log = await api("/api/admin/log?lines=300");
+    elements.serviceLogPath.textContent = log.path;
+    elements.serviceLogLines.textContent = log.lines.join("\n") || "The log is empty.";
+    elements.serviceLogLines.scrollTop = elements.serviceLogLines.scrollHeight;
+  } catch (error) {
+    elements.serviceLogLines.textContent = error.message;
+  }
+}
+
+elements.serviceLog.addEventListener("toggle", () => {
+  if (elements.serviceLog.open) loadServiceLog();
+});
+elements.refreshLog.addEventListener("click", loadServiceLog);
+
 async function initialize(status) {
   elements.adminUsername.value = status.user.username;
+  loadSystemStatus();
   try {
     const [settings, telegram, endpoints] = await Promise.all([
       api("/api/admin/settings"),
@@ -126,6 +190,12 @@ async function initialize(status) {
     elements.usedCritical.value = settings.storage_used_critical_percent;
     elements.errorThreshold.value = settings.storage_error_warning_count;
     elements.alertCheckInterval.value = settings.storage_alert_check_interval_seconds;
+    elements.retryAttempts.value = settings.retry_attempts;
+    elements.retryDelay.value = settings.retry_delay_minutes;
+    elements.lockWait.value = settings.lock_wait_seconds;
+    elements.deleteLimit.value = settings.mirror_delete_limit_percent;
+    elements.alertRepeat.value = settings.alert_repeat_hours;
+    elements.databaseBackups.value = settings.database_backups_to_keep;
     applyTelegramSettings(telegram);
     remoteEndpoints = endpoints;
     renderRemoteProfiles();
@@ -161,6 +231,12 @@ elements.settingsForm.addEventListener("submit", async event => {
         storage_used_critical_percent: Number(elements.usedCritical.value),
         storage_error_warning_count: Number(elements.errorThreshold.value),
         storage_alert_check_interval_seconds: Number(elements.alertCheckInterval.value),
+        retry_attempts: Number(elements.retryAttempts.value),
+        retry_delay_minutes: Number(elements.retryDelay.value),
+        lock_wait_seconds: Number(elements.lockWait.value),
+        mirror_delete_limit_percent: Number(elements.deleteLimit.value),
+        alert_repeat_hours: Number(elements.alertRepeat.value),
+        database_backups_to_keep: Number(elements.databaseBackups.value),
       }),
     });
     showToast("Application settings saved.");

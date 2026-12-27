@@ -5,9 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="description" content="LocalSync administrator settings.">
     <title>Admin · LocalSync</title>
-    <link rel="stylesheet" href="/static/styles.css?v=20260821.2">
-    <script src="/static/auth.js?v=20260821.2" defer></script>
-    <script src="/static/admin.js?v=20260821.2" defer></script>
+    <link rel="stylesheet" href="/static/styles.css?v=4.0.0">
+    <script src="/static/auth.js?v=4.0.0" defer></script>
+    <script src="/static/admin.js?v=4.0.0" defer></script>
   </head>
   <body>
     <section id="auth-screen" class="auth-screen hidden">
@@ -34,7 +34,17 @@
       </header>
 
       <main class="admin-shell">
-        <header class="admin-heading"><p class="eyebrow">ADMINISTRATION</p><h1>Application settings</h1><p>Manage global behavior, storage alert thresholds, Telegram notifications, and administrator credentials.</p></header>
+        <header class="admin-heading"><p class="eyebrow">ADMINISTRATION</p><h1>Application settings</h1><p>Manage reliability, storage alert thresholds, Telegram notifications, and administrator credentials.</p></header>
+
+        <section class="panel admin-section">
+          <div class="panel-title"><div><p class="step">SYSTEM STATUS</p><h2>This installation</h2><p id="system-summary">Reading the current status…</p></div></div>
+          <dl id="system-facts" class="system-facts"></dl>
+          <details id="service-log" class="exclusions service-log">
+            <summary><span><strong>Service log</strong><small id="service-log-path">The newest messages of the LocalSync service.</small></span><i>⌄</i></summary>
+            <pre id="service-log-lines" class="log-view" tabindex="0" aria-label="Service log">Loading…</pre>
+            <button id="refresh-log" class="text-button" type="button">Refresh</button>
+          </details>
+        </section>
 
         <section class="panel admin-section">
           <div class="panel-title"><div><p class="step">LOGS & DEFAULTS</p><h2>Application behavior</h2><p>These settings apply globally. Existing group-specific intervals are not overwritten.</p></div></div>
@@ -45,6 +55,13 @@
             <label class="admin-field" for="preview-timeout"><span><strong>Preview time limit</strong><small>Stops unusually large or slow previews with a clear message.</small></span><span class="number-input"><input id="preview-timeout" type="number" min="10" max="3600" required><b>seconds</b></span></label>
             <label class="admin-field" for="session-duration"><span><strong>Login session duration</strong><small>Administrators must sign in again after this period.</small></span><span class="number-input"><input id="session-duration" type="number" min="1" max="8760" required><b>hours</b></span></label>
             <label class="admin-field" for="default-monitor-interval"><span><strong>Default monitor interval</strong><small>Pre-filled for new groups; minimum two seconds.</small></span><span class="number-input"><input id="default-monitor-interval" type="number" min="2" max="86400" required><b>seconds</b></span></label>
+            <div class="admin-subheading"><p class="step">RELIABILITY</p><h3>Failures, retries, and safety limits</h3><p>These rules apply to every group.</p></div>
+            <label class="admin-field" for="retry-attempts"><span><strong>Retry a failed automatic run</strong><small>You are notified only after the last attempt fails too. 0 turns retries off.</small></span><span class="number-input"><input id="retry-attempts" type="number" min="0" max="10" required><b>times</b></span></label>
+            <label class="admin-field" for="retry-delay"><span><strong>First retry after</strong><small>The pause doubles for every further attempt.</small></span><span class="number-input"><input id="retry-delay" type="number" min="1" max="1440" required><b>minutes</b></span></label>
+            <label class="admin-field" for="lock-wait"><span><strong>Wait for files in use</strong><small>At the end of a run, LocalSync waits this long for files that another program still has open.</small></span><span class="number-input"><input id="lock-wait" type="number" min="0" max="1800" required><b>seconds</b></span></label>
+            <label class="admin-field" for="delete-limit"><span><strong>Mirror safety stop</strong><small>Stop an automatic run that would delete more than this share of a backup. 100 turns the limit off. An empty source folder always stops the run.</small></span><span class="number-input"><input id="delete-limit" type="number" min="1" max="100" required><b>%</b></span></label>
+            <label class="admin-field" for="alert-repeat"><span><strong>Repeat an unresolved alert</strong><small>A lasting problem is reported once and then again after this time. 0 reports it only once.</small></span><span class="number-input"><input id="alert-repeat" type="number" min="0" max="720" required><b>hours</b></span></label>
+            <label class="admin-field" for="database-backups"><span><strong>Daily database backups</strong><small>Copies of LocalSync's own settings and history in <code>data/backups</code>. 0 turns them off.</small></span><span class="number-input"><input id="database-backups" type="number" min="0" max="365" required><b>copies</b></span></label>
             <div class="admin-subheading"><p class="step">STORAGE ALERTS</p><h3>Warning and critical thresholds</h3><p>The dashboard and Telegram monitor use the same values.</p></div>
             <div class="admin-field"><span><strong>SSD / NVMe temperature</strong><small>Applies to solid-state storage, including M.2 NVMe drives.</small></span><span class="threshold-pair"><label for="temperature-ssd-warning">Warning <span class="number-input"><input id="temperature-ssd-warning" type="number" min="20" max="100" required><b>°C</b></span></label><label for="temperature-ssd-critical">Critical <span class="number-input"><input id="temperature-ssd-critical" type="number" min="21" max="110" required><b>°C</b></span></label></span></div>
             <div class="admin-field"><span><strong>HDD temperature</strong><small>Applies to rotational hard drives.</small></span><span class="threshold-pair"><label for="temperature-hdd-warning">Warning <span class="number-input"><input id="temperature-hdd-warning" type="number" min="20" max="100" required><b>°C</b></span></label><label for="temperature-hdd-critical">Critical <span class="number-input"><input id="temperature-hdd-critical" type="number" min="21" max="110" required><b>°C</b></span></label></span></div>
@@ -64,8 +81,8 @@
             <label class="admin-field admin-text-field" for="telegram-token"><span><strong>Bot API token</strong><small id="telegram-token-status">No token is saved. Create one with Telegram's @BotFather.</small></span><input id="telegram-token" type="password" maxlength="256" autocomplete="off" placeholder="Leave blank to keep the saved token"></label>
             <label class="admin-field admin-text-field" for="telegram-chat-id"><span><strong>Chat ID</strong><small>Private/group numeric ID or a channel username such as @channelname.</small></span><input id="telegram-chat-id" maxlength="128" autocomplete="off" placeholder="Example: 123456789 or -100…"></label>
             <label class="admin-field" for="telegram-storage-alerts"><span><strong>Storage alerts</strong><small>Temperature, wear, capacity, health, availability, and disk-error transitions.</small></span><span class="switch"><input id="telegram-storage-alerts" type="checkbox"><i></i></span></label>
-            <label class="admin-field" for="telegram-recovery"><span><strong>Recovery messages</strong><small>Notify when a warning or critical condition becomes healthy again.</small></span><span class="switch"><input id="telegram-recovery" type="checkbox"><i></i></span></label>
-            <label class="admin-field" for="telegram-sync-failures"><span><strong>Failed synchronizations</strong><small>Notify when a manual or monitored group cannot complete.</small></span><span class="switch"><input id="telegram-sync-failures" type="checkbox"><i></i></span></label>
+            <label class="admin-field" for="telegram-recovery"><span><strong>Recovery messages</strong><small>Notify when a storage alert clears or a failed group works again.</small></span><span class="switch"><input id="telegram-recovery" type="checkbox"><i></i></span></label>
+            <label class="admin-field" for="telegram-sync-failures"><span><strong>Failed synchronizations</strong><small>Notify when a group still fails after its automatic retries, or is overdue.</small></span><span class="switch"><input id="telegram-sync-failures" type="checkbox"><i></i></span></label>
             <label class="admin-field" for="telegram-sync-warnings"><span><strong>Synchronization warnings</strong><small>Notify about skipped transient files and unresolved conflicts.</small></span><span class="switch"><input id="telegram-sync-warnings" type="checkbox"><i></i></span></label>
             <label class="admin-field" for="telegram-sync-success"><span><strong>Successful changes</strong><small>Optional message after a run that actually copied, created, or removed something. No-op checks stay silent.</small></span><span class="switch"><input id="telegram-sync-success" type="checkbox"><i></i></span></label>
             <label class="admin-field" for="telegram-clear-token"><span><strong>Remove saved bot token</strong><small>Apply this only when disconnecting the existing Telegram bot.</small></span><input id="telegram-clear-token" type="checkbox"></label>

@@ -1,24 +1,36 @@
-"""Telegram delivery and transition-based storage alert monitoring."""
+"""Telegram delivery, synchronization alerts, and storage alert monitoring."""
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import logging
 import platform
 import threading
-from typing import Any, Callable
+import time
+from typing import Any, Callable, Literal
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from . import __version__
 from .database import Database
+from .health import is_overdue
 from .storage_dashboard import StorageDashboard, storage_thresholds
 
 
 logger = logging.getLogger("localsync.notifications")
 
+DELIVERY_DELAYS = (0, 15, 60, 300)
+CHANGED_ALERT_SECONDS = 3600
+MAX_LISTED_FAILURES = 5
+
 
 class TelegramNotificationError(Exception):
     """A user-facing Telegram delivery error that never includes the bot token."""
+
+    def __init__(self, message: str, *, retryable: bool = False):
+        super().__init__(message)
+        self.retryable = retryable
 
 
 def send_telegram_message(
@@ -39,7 +51,7 @@ def send_telegram_message(
     request = Request(
         f"https://api.telegram.org/bot{token}/sendMessage",
         data=body,
-        headers={"Content-Type": "application/json", "User-Agent": "LocalSync/3.0"},
+        headers={"Content-Type": "application/json", "User-Agent": f"LocalSync/{__version__}"},
         method="POST",
     )
     try:
@@ -53,12 +65,14 @@ def send_telegram_message(
         except (OSError, ValueError, AttributeError):
             pass
         raise TelegramNotificationError(
-            description or f"Telegram rejected the request with HTTP {exc.code}."
+            description or f"Telegram rejected the request with HTTP {exc.code}.",
+            retryable=exc.code == 429 or exc.code >= 500,
         ) from exc
     except (URLError, OSError, TimeoutError) as exc:
         reason = getattr(exc, "reason", None)
         raise TelegramNotificationError(
-            f"Could not connect to Telegram: {reason or type(exc).__name__}."
+            f"Could not connect to Telegram: {reason or type(exc).__name__}.",
+            retryable=True,
         ) from exc
     except (ValueError, AttributeError) as exc:
         raise TelegramNotificationError("Telegram returned an unreadable response.") from exc
@@ -68,74 +82,253 @@ def send_telegram_message(
     return payload
 
 
-def queue_sync_notification(
-    database: Database,
+def _deliver_in_background(telegram: dict[str, Any], text: str) -> None:
+    """Send a message without delaying a run, and keep trying while the network is down."""
+
+    def deliver() -> None:
+        for position, delay in enumerate(DELIVERY_DELAYS):
+            if delay:
+                time.sleep(delay)
+            try:
+                send_telegram_message(telegram["bot_token"], telegram["chat_id"], text)
+                return
+            except TelegramNotificationError as exc:
+                last = position == len(DELIVERY_DELAYS) - 1 or not exc.retryable
+                logger.warning(
+                    "Telegram did not accept a message%s: %s", "" if last else ", trying again", exc
+                )
+                if last:
+                    return
+            except Exception:
+                logger.exception("Could not deliver a notification to Telegram")
+                return
+
+    threading.Thread(target=deliver, name="localsync-notification", daemon=True).start()
+
+
+def _usable_telegram(database: Database) -> dict[str, Any] | None:
+    try:
+        telegram = database.get_telegram_settings(include_token=True)
+    except Exception:
+        logger.exception("Could not read the Telegram settings")
+        return None
+    if telegram["enabled"] and telegram.get("bot_token") and telegram.get("chat_id"):
+        return telegram
+    return None
+
+
+ALERT_LEVELS = {
+    "failed": "failed",
+    "partial": "failed",
+    "interrupted": "failed",
+    "warning": "warning",
+    "success": "ok",
+    "no_change": "ok",
+}
+
+
+def decide_alert(
+    previous: dict[str, Any] | None,
+    level: str,
+    signature: str,
+    now: float,
+    repeat_seconds: float,
+) -> Literal["alert", "reminder", "recovered", "none"]:
+    """Report changes once, repeat an unresolved problem rarely, and announce recovery."""
+
+    known_level = (previous or {}).get("alert_level") or "ok"
+    sent_at = (previous or {}).get("alert_sent_at")
+    if level == "ok":
+        return "recovered" if known_level != "ok" and sent_at else "none"
+    if known_level != level or not sent_at:
+        return "alert"
+    if repeat_seconds and now - sent_at >= repeat_seconds:
+        return "reminder"
+    if signature != previous.get("alert_signature") and now - sent_at >= CHANGED_ALERT_SECONDS:
+        return "alert"
+    return "none"
+
+
+def _format_bytes(size: float) -> str:
+    from .executor import format_bytes
+
+    return format_bytes(size)
+
+
+def _format_duration(seconds: float) -> str:
+    minutes, seconds = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours} h {minutes} min"
+    return f"{minutes} min {seconds} s" if minutes else f"{seconds} s"
+
+
+def _format_moment(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp).strftime("%a %d %b, %H:%M")
+
+
+def _result_lines(summary: dict[str, Any]) -> list[str]:
+    removed = summary.get("files_deleted", 0) + summary.get("directories_deleted", 0)
+    lines = [
+        f"Copied: {summary.get('copies', 0)} file(s), "
+        f"{_format_bytes(summary.get('bytes_to_copy', 0))}"
+    ]
+    if removed:
+        lines.append(f"Removed: {removed} item(s)")
+    if summary.get("conflicts"):
+        lines.append(f"Conflicts: {summary['conflicts']}")
+    if summary.get("duration_seconds"):
+        lines.append(f"Duration: {_format_duration(summary['duration_seconds'])}")
+    return lines
+
+
+def compose_sync_message(
+    kind: str,
     *,
     group_name: str,
     status: str,
     trigger_type: str,
-    summary: dict[str, int],
+    summary: dict[str, Any],
     message: str | None = None,
-) -> bool:
-    """Deliver a sync-result notification without delaying the synchronization run."""
-
-    try:
-        telegram = database.get_telegram_settings(include_token=True)
-    except Exception:
-        logger.exception("Could not read Telegram settings for a synchronization result")
-        return False
-    preference = {
-        "failed": "notify_sync_failures",
-        "warning": "notify_sync_warnings",
-        "success": "notify_sync_success",
-    }.get(status)
-    if (
-        not preference
-        or not telegram.get("enabled")
-        or not telegram.get(preference)
-        or not telegram.get("bot_token")
-        or not telegram.get("chat_id")
-    ):
-        return False
-
-    source = "automatic monitor" if trigger_type == "monitor" else "manual run"
+    failures: list[dict[str, Any]] | None = None,
+    attempt: int = 1,
+    next_run_at: float | None = None,
+) -> str:
     title = {
         "failed": "FAILED",
+        "interrupted": "FAILED",
+        "partial": "INCOMPLETE",
         "warning": "WARNING",
         "success": "COMPLETED",
+        "no_change": "COMPLETED",
     }[status]
+    if kind == "recovered":
+        title = "RECOVERED"
+    elif kind == "reminder":
+        title = "STILL FAILING" if ALERT_LEVELS[status] == "failed" else "WARNING CONTINUES"
+    source = "automatic" if trigger_type == "monitor" else "manual"
     lines = [
         f"LocalSync {title} — {platform.node() or 'local computer'}",
-        f"Group: {group_name}",
-        f"Trigger: {source}",
+        f"Group: {group_name} ({source} run)",
     ]
-    if status != "failed":
-        lines.extend(
-            [
-                f"Copied: {summary.get('copies', 0)} file(s)",
-                f"Created: {summary.get('directories_created', 0)} folder(s)",
-                "Removed: "
-                f"{summary.get('files_deleted', 0) + summary.get('directories_deleted', 0)} item(s)",
-                f"Conflicts: {summary.get('conflicts', 0)}",
-            ]
-        )
-    if message:
+    if kind == "recovered":
+        lines.append("The latest run completed and the backup is up to date again.")
+    elif failures:
+        lines.append("")
+        for failure in failures[:MAX_LISTED_FAILURES]:
+            lines.append(f"• {failure['relative_path']}: {failure['message']}")
+        if len(failures) > MAX_LISTED_FAILURES:
+            lines.append(f"• {len(failures) - MAX_LISTED_FAILURES} more item(s)")
+        lines.append("")
+    elif message:
         lines.append(f"Details: {message[:1200]}")
+    if status != "failed" or summary.get("copies"):
+        lines.extend(_result_lines(summary))
+    if kind != "recovered" and ALERT_LEVELS[status] == "failed":
+        if attempt > 1:
+            lines.append(f"Attempts: {attempt}")
+        if next_run_at:
+            lines.append(f"Next run: {_format_moment(next_run_at)}")
+    return "\n".join(lines)
 
-    def deliver() -> None:
-        try:
-            send_telegram_message(
-                telegram["bot_token"], telegram["chat_id"], "\n".join(lines)
-            )
-        except Exception:
-            logger.exception("Could not deliver synchronization notification to Telegram")
 
-    threading.Thread(
-        target=deliver,
-        name="localsync-sync-notification",
-        daemon=True,
-    ).start()
-    return True
+def notify_sync_result(
+    database: Database,
+    *,
+    group_id: int,
+    group_name: str,
+    status: str,
+    trigger_type: str,
+    summary: dict[str, Any],
+    message: str | None = None,
+    failures: list[dict[str, Any]] | None = None,
+    attempt: int = 1,
+    next_run_at: float | None = None,
+    retry_pending: bool = False,
+    now: float | None = None,
+) -> str:
+    """Tell the administrator about a finished run when it is worth an interruption.
+
+    A failure that will be retried automatically stays silent. Returns what was sent:
+    ``alert``, ``reminder``, ``recovered``, ``success``, or ``none``.
+    """
+
+    now = now or time.time()
+    level = ALERT_LEVELS.get(status)
+    if level is None or retry_pending:
+        return "none"
+    signature = "|".join(
+        sorted(f"{item['category']}:{item['relative_path']}" for item in failures or [])
+    )[:2000] or (message or "")[:500]
+    previous = database.get_alert_state(group_id)
+    repeat_seconds = database.get_settings()["alert_repeat_hours"] * 3600
+    kind: str = decide_alert(previous, level, signature, now, repeat_seconds)
+    telegram = _usable_telegram(database)
+    if kind == "none" and status == "success":
+        kind = "success"
+    preference = {
+        "recovered": "notify_recovery",
+        "success": "notify_sync_success",
+    }.get(kind, "notify_sync_failures" if level == "failed" else "notify_sync_warnings")
+    # A recovery is also a success, so either preference is a reason to report it.
+    wanted = bool(telegram) and (
+        telegram[preference] or (kind == "recovered" and telegram["notify_sync_success"])
+    )
+    if kind != "none" and wanted:
+        _deliver_in_background(
+            telegram,
+            compose_sync_message(
+                kind,
+                group_name=group_name,
+                status=status,
+                trigger_type=trigger_type,
+                summary=summary,
+                message=message,
+                failures=failures,
+                attempt=attempt,
+                next_run_at=next_run_at,
+            ),
+        )
+    if level == "ok":
+        if previous and previous["alert_level"] != "ok":
+            database.set_alert_state(group_id, "ok", "", None)
+    elif kind in {"alert", "reminder"}:
+        database.set_alert_state(group_id, level, signature, now if wanted else None)
+    return kind if wanted else "none"
+
+
+def notify_overdue_groups(database: Database, now: float | None = None) -> list[str]:
+    """Report scheduled groups that quietly stopped producing good backups."""
+
+    now = now or time.time()
+    telegram = _usable_telegram(database)
+    if not telegram or not telegram["notify_sync_failures"]:
+        return []
+    repeat_seconds = database.get_settings()["alert_repeat_hours"] * 3600
+    reported = []
+    for group in database.list_groups():
+        previous = database.get_alert_state(group["id"])
+        if not is_overdue(group, now) or (previous or {}).get("alert_level") == "failed":
+            continue
+        kind = decide_alert(previous, "overdue", "overdue", now, repeat_seconds)
+        if kind == "none":
+            continue
+        last = group["last_success_at"]
+        _deliver_in_background(
+            telegram,
+            "\n".join(
+                [
+                    f"LocalSync OVERDUE — {platform.node() or 'local computer'}",
+                    f"Group: {group['name']}",
+                    "There has been no successful run "
+                    + (f"since {_format_moment(last)}." if last else "yet."),
+                    "Was the computer off or asleep at the scheduled time?",
+                ]
+            ),
+        )
+        database.set_alert_state(group["id"], "overdue", "overdue", now)
+        reported.append(group["name"])
+    return reported
 
 
 def collect_storage_alert_states(snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:

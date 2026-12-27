@@ -5,9 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="description" content="Manage and monitor local directory synchronization groups.">
     <title>LocalSync</title>
-    <link rel="stylesheet" href="/static/styles.css?v=20260821.3">
-    <script src="/static/auth.js?v=20260821.3" defer></script>
-    <script src="/static/app.js?v=20260821.3" defer></script>
+    <link rel="stylesheet" href="/static/styles.css?v=4.0.0">
+    <script src="/static/auth.js?v=4.0.0" defer></script>
+    <script src="/static/app.js?v=4.0.0" defer></script>
   </head>
   <body>
     <section id="auth-screen" class="auth-screen hidden">
@@ -101,6 +101,18 @@
             </div>
           </div>
 
+          <section id="group-status" class="group-status hidden" aria-live="polite">
+            <div class="group-status-main">
+              <i id="group-status-dot" class="health-dot"></i>
+              <div><strong id="group-status-title"></strong><span id="group-status-detail"></span></div>
+            </div>
+            <dl class="group-status-facts">
+              <div><dt>Last good run</dt><dd id="group-status-last">—</dd></div>
+              <div><dt>Next run</dt><dd id="group-status-next">—</dd></div>
+            </dl>
+            <button id="run-now" class="button secondary" type="button">Run now</button>
+          </section>
+
           <section class="panel paths-panel">
             <div class="panel-title">
               <div><p class="step">01</p><h2>Directory paths</h2><p>Add the folders that belong to each side of this group.</p></div>
@@ -140,6 +152,18 @@
                 <span><strong>Different file policy</strong><small>Used when paths contain different copies of the same file.</small></span>
                 <select id="conflict-policy"><option value="newer">Newest copy wins</option><option value="a_wins">Directory A wins</option><option value="b_wins">Directory B wins</option></select>
               </label>
+              <label class="select-row" for="snapshot-mode">
+                <span><strong>Files in use</strong><small id="snapshot-hint">Read running virtual machines, databases, and locked files from a Windows snapshot, so every file belongs to the same moment.</small></span>
+                <select id="snapshot-mode"><option value="auto">Snapshot when needed</option><option value="always">Always use a snapshot</option><option value="off">Never use a snapshot</option></select>
+              </label>
+              <label class="number-field" for="versions-to-keep">
+                <span><strong>Keep previous versions</strong><small>Keep files that a run replaces or deletes in <code>.localsync-versions</code> inside each local destination. 0 turns this off. Every version needs its own space.</small></span>
+                <span class="number-input"><input id="versions-to-keep" type="number" min="0" max="365" value="0"><b>runs</b></span>
+              </label>
+              <label class="switch-row">
+                <span><strong>Verify every copy</strong><small>Read each new local copy back and compare it with the source before it replaces the old one. Copying takes about twice as long.</small></span>
+                <span class="switch"><input id="verify-copies" type="checkbox"><i></i></span>
+              </label>
               <details class="exclusions">
                 <summary><span><strong>Excluded files</strong><small>Optional patterns such as <code>*.tmp</code>, <code>.git</code>, or <code>node_modules</code>.</small></span><i>⌄</i></summary>
                 <label class="sr-only" for="exclusions">Excluded file patterns</label>
@@ -169,6 +193,7 @@
                   <label><input type="checkbox" name="monitor-weekday" value="5" checked><span>Sat</span></label>
                   <label><input type="checkbox" name="monitor-weekday" value="6" checked><span>Sun</span></label>
                 </div>
+                <label class="switch-row compact"><span><strong>Catch up on missed runs</strong><small>Run as soon as LocalSync starts again if the computer was off at the scheduled time.</small></span><span class="switch"><input id="catch-up-missed" type="checkbox"><i></i></span></label>
               </div>
               <label class="switch-row compact"><span><strong>Monitor permanently</strong><small>Continue until you turn monitoring off.</small></span><span class="switch"><input id="monitor-permanent" type="checkbox" checked><i></i></span></label>
               <label id="duration-row" class="number-field hidden" for="monitor-duration"><span><strong>Monitoring duration</strong><small>Monitoring turns itself off after this time.</small></span><span class="number-input"><input id="monitor-duration" type="number" min="1" max="525600" value="60"><b>minutes</b></span></label>
@@ -187,9 +212,10 @@
           </div>
 
           <section id="live-progress" class="panel live-progress hidden" aria-live="polite">
-            <div class="live-progress-heading"><div><p class="step">LIVE SYNCHRONIZATION</p><h2 id="live-progress-title">Scanning directories</h2></div><span id="live-progress-status" class="status-pill">Running</span></div>
+            <div class="live-progress-heading"><div><p class="step">LIVE SYNCHRONIZATION</p><h2 id="live-progress-title">Scanning directories</h2></div><div class="live-progress-actions"><span id="live-progress-status" class="status-pill">Running</span><button id="stop-run" class="button danger-button compact" type="button">Stop</button></div></div>
             <div class="progress-track"><i id="live-progress-bar"></i></div>
             <div class="live-progress-details"><strong id="live-progress-count">Preparing file list...</strong><span id="live-progress-operation"></span></div>
+            <p id="live-progress-speed" class="live-progress-speed"></p>
           </section>
 
           <section id="result-panel" class="panel results hidden" aria-live="polite">

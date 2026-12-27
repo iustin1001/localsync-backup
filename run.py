@@ -1,42 +1,41 @@
 """Convenience entry point for LocalSync."""
 
-from datetime import datetime
-from pathlib import Path
-import sys
+import faulthandler
+import logging
+import os
+
 import uvicorn
 
-
-def prepare_background_output() -> None:
-    """Give pythonw.exe streams that Uvicorn can use for logging."""
-
-    if sys.stdout is not None and sys.stderr is not None:
-        return
-
-    data_directory = Path(__file__).resolve().parent / "data"
-    data_directory.mkdir(parents=True, exist_ok=True)
-    log_path = data_directory / "localsync-service.log"
-    previous_log_path = data_directory / "localsync-service.log.1"
-    if log_path.exists() and log_path.stat().st_size >= 2 * 1024 * 1024:
-        previous_log_path.unlink(missing_ok=True)
-        log_path.replace(previous_log_path)
-
-    background_output = log_path.open("a", encoding="utf-8", buffering=1)
-    if sys.stdout is None:
-        sys.stdout = background_output
-    if sys.stderr is None:
-        sys.stderr = background_output
-    print(f"\n[{datetime.now().astimezone().isoformat(timespec='seconds')}] Starting LocalSync")
+from app import __version__
+from app.logging_setup import configure_logging, uvicorn_log_config
+from app.paths import CRASH_LOG_PATH, LOG_PATH
 
 
-if __name__ == "__main__":
-    prepare_background_output()
+def main() -> None:
+    configure_logging(LOG_PATH)
+    # Python cannot log a crash inside a native library, but it can still write a trace.
+    crash_log = CRASH_LOG_PATH.open("a", encoding="utf-8")
+    faulthandler.enable(crash_log)
+
+    host = os.environ.get("LOCALSYNC_HOST", "127.0.0.1")
+    port = int(os.environ.get("LOCALSYNC_PORT", "8082"))
+    logging.getLogger("localsync").info(
+        "Starting LocalSync %s on http://%s:%s", __version__, host, port
+    )
     # Reloading can briefly mix old and new modules during multi-file updates.
     # LocalSync is a persistent local service, so stable single-process mode is
     # the safe default. Restart it manually after changing application code.
     uvicorn.run(
         "app.main:app",
-        host="127.0.0.1",
-        port=8082,
+        host=host,
+        port=port,
         reload=False,
         access_log=False,
+        log_config=uvicorn_log_config(),
+        # Open progress streams would otherwise delay a shutdown for up to a minute.
+        timeout_graceful_shutdown=5,
     )
+
+
+if __name__ == "__main__":
+    main()
